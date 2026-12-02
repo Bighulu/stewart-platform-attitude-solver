@@ -77,6 +77,50 @@ def formula_for(key: str) -> tuple[str, str]:
     return html_to_text(h.formula), html_to_text(h.note or h.plain)
 
 
+# ---------------------------------------------------------------- 符号数字化
+def status_code(text: str) -> str:
+    """把界面状态符号转成阿拉伯数字等级（不加颜色）。
+
+    0 = 正常/通过，1 = 警告（超速/超限/未收敛），2 = 错误/失败。
+    """
+    s = str(text or "")
+    if any(t in s for t in ("✗", "失败", "错误", "FAILED")):
+        return "2"
+    if any(t in s for t in ("⚠", "警告", "超速", "超限", "未收敛", "未连接")):
+        return "1"
+    if any(t in s for t in ("✓", "正常", "通过", "收敛", "已连接")):
+        return "0"
+    return ""      # 纯数值/无状态含义的字符保持原样
+
+
+def concretize(formula: str, index: int, mapping: dict[str, str] | None = None) -> str:
+    """把公式里的循环下标按具体序号改成阿拉伯数字。
+
+    例如第 3 缸：Lᵢ → L3、bᵢ → b3、pᵢ → p3、xᵢ → x3、qₖ → q3。
+    只替换「明确的循环变量下标」；数学常量下标（如 R_z、R_31、q0）
+    和约定符号保持不变，避免改变公式含义。mapping 可追加自定义替换。
+    """
+    s = formula
+    n = max(1, int(index))
+    # html_to_text 输出的下标字母是紧跟形式（Li/pi/bi），用正则按词边界精确替换。
+    # 只动明确的循环变量；Rz/R31/q01 等常量下标不动。
+    variables = ["L", "l", "b", "p", "x", "y", "z", "u", "r", "q", "v", "a", "θ", "d"]
+    def repl(m):
+        return f"{m.group(1)}{n}"
+    pattern = r"(?<![A-Za-z0-9])([" + "".join(variables) + r"])([ijk])?(?![A-Za-z])"
+    # 两轮：先替换带下标的（Li→L3），用占位符保护，再处理其他
+    for var in variables:
+        s = re.sub(rf"(?<![A-Za-z0-9])({re.escape(var)})([ijk])(?![A-Za-z0-9])",
+                   lambda m, v=var: f"{v}{n}", s)
+    # 复合下标 xbi / ybi / zbi → xb3 等
+    for axis in ("x", "y", "z"):
+        s = re.sub(rf"(?<![A-Za-z0-9])({axis})bi(?![A-Za-z0-9])", rf"\1b{n}", s)
+    if mapping:
+        for old, new in mapping.items():
+            s = s.replace(old, new)
+    return s
+
+
 # ---------------------------------------------------------------- 文档骨架
 def new_document(title: str, subtitle: str = "") -> Document:
     doc = Document()
@@ -137,3 +181,28 @@ def add_formula_block(doc: Document, key: str, label: str = "") -> None:
         for r in q.runs:
             r.font.size = Pt(9)
             r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+
+
+def dump_dict_docx(path: str, title: str, sections: dict,
+                   subtitle: str = "") -> None:
+    """把 {分类: {字段: 值}} 结构写成 Word 报告（用于计算档案/全部数据）。
+
+    包含公式节时单独成章；状态符号自动转数字等级；值里的字母下标按字段序号数字化。
+    """
+    doc = new_document(title, subtitle)
+    for section, kv in sections.items():
+        if not isinstance(kv, dict):
+            continue
+        if section in ("公式", "转换公式", "formulas"):
+            doc.add_heading(section, level=1)
+            for k, v in kv.items():
+                doc.add_heading(str(k), level=3)
+                doc.add_paragraph(str(v))
+            continue
+        doc.add_heading(str(section), level=1)
+        rows = []
+        for i, (k, v) in enumerate(kv.items(), 1):
+            txt = status_code(v) or str(v)
+            rows.append((f"{i} {k}", txt, ""))
+        add_formula_table(doc, rows)
+    doc.save(path)

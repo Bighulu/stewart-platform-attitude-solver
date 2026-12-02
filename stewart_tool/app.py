@@ -1094,8 +1094,26 @@ class Launcher(QMainWindow):
 
     def export_profile(self, name):
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出档案包", export_path(f"{name}_档案包.json"), "档案包 (*.json)")
+            self, "导出档案包", export_path(f"{name}_档案包.json"),
+            "档案包 (*.json);;Word 报告 (*.docx)")
         if not path:
+            return
+        if DOCX_EXPORT and path.lower().endswith(".docx"):
+            data = self.manager.load(name)
+            if data is None:
+                QMessageBox.information(self, "导出失败", "档案不存在。")
+                return
+            cfg = data.get("config") or {}
+            sections = {
+                "档案信息": {"名称": data.get("name", name),
+                           "备注": data.get("note", ""),
+                           "修改时间": data.get("modified", "")},
+                "平台与电缸配置": {f"{i} {k}": str(v) for i, (k, v) in enumerate(cfg.items(), 1)},
+            }
+            DOCX_EXPORT.dump_dict_docx(
+                path, f"档案包 · {name}", sections,
+                subtitle="Word 报告格式（如需可重新导入的档案，请选 .json）")
+            QMessageBox.information(self, "导出完成", f"档案「{name}」的 Word 报告已导出到：\n{path}")
             return
         ok = self.manager.export_package(name, path)
         QMessageBox.information(self, "导出完成" if ok else "导出失败",
@@ -3342,7 +3360,7 @@ class MainWindow(QMainWindow):
 
         self.batch_table = QTableWidget()
         cols = ["序号", "ΔX(mm)", "ΔY(mm)", "ΔZ(mm)", "ΔRoll(°)", "ΔPitch(°)", "ΔYaw(°)",
-                "最大残差(mm)", "铰点校验", "状态"]
+                "最大残差(mm)", "铰点校验(0/1/2)", "状态(0/1/2)"]
         self.batch_table.setColumnCount(len(cols)); self.batch_table.setHorizontalHeaderLabels(cols)
         self.batch_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -3823,9 +3841,10 @@ class MainWindow(QMainWindow):
                 kmap = ["out_x", "out_y", "out_z", "out_roll", "out_pitch", "out_yaw"]
                 labels = ["X 纵荡", "Y 横荡", "Z 升沉", "Roll", "Pitch", "Yaw"]
                 rows = []
-                for k, lab in zip(kmap, labels):
+                for i, (k, lab) in enumerate(zip(kmap, labels)):
                     fml, _ = DOCX_EXPORT.formula_for(k)
-                    rows.append((lab, "见上表", fml))
+                    rows.append((f"{i+1} {lab}", "见上表",
+                                 DOCX_EXPORT.concretize(fml, i + 1)))
                 DOCX_EXPORT.add_formula_table(doc, rows)
                 doc.add_heading("附：采样判据", level=1)
                 for k, label in (("fk_leg_i", "缸长约束 L_i ∈ [L_min, L_max]"),
@@ -3943,8 +3962,9 @@ class MainWindow(QMainWindow):
             finite_spd = np.isfinite(leg_spd)
             over_speed = bool(cap > 0 and np.any(finite_spd & (leg_spd > cap + 1e-6)))
             spd = "—" if i == 0 or not np.any(finite_spd) else f"{float(np.max(leg_spd[finite_spd])):.1f}"
-            state = (preview_err[:12] if preview_err else
-                     ("⚠超速" if over_speed else ("✓" if ok else "⚠超限")))
+            state = (DOCX_EXPORT.status_code("✗" + preview_err[:10]) if preview_err else
+                     DOCX_EXPORT.status_code("⚠超速" if over_speed else
+                                             ("✓正常" if ok else "⚠超限")))
             cells = [str(i + 1),
                      f"{vals[0]:.1f}, {vals[1]:.1f}, {vals[2]:.1f}" if mode == 0 else "—",
                      f"{vals[3]:.1f}, {vals[4]:.1f}, {vals[5]:.1f}" if mode == 0 else "—",
@@ -4014,7 +4034,8 @@ class MainWindow(QMainWindow):
             over_speed = bool(cap > 0 and np.any(finite_spd & (leg_spd > cap + 1e-6)))
             spd_txt = ("—" if prev is None or not np.any(finite_spd)
                        else f"{float(np.max(leg_spd[finite_spd])):.1f}")
-            state_txt = "⚠超速" if over_speed else ("⚠超限" if (limit.startswith("⚠") or joint_bad) else "✓")
+            state_txt = DOCX_EXPORT.status_code(
+                "⚠超速" if over_speed else ("⚠超限" if (limit.startswith("⚠") or joint_bad) else "✓正常"))
             row = self._traj_index - 1
             if 0 <= row < self.traj_table.rowCount():
                 for c_idx, txt in ((4, spd_txt), (5, state_txt), (7, "已播放")):
@@ -4224,7 +4245,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "无结果", "请先执行正解计算。"); return
         path, _ = QFileDialog.getSaveFileName(
             self, "保存计算存档", export_path(f"{self.profile_name}_计算存档.json"),
-            "JSON (*.json)")
+            "JSON (*.json);;Word 文档 (*.docx)")
         if not path:
             return
         try:
@@ -4286,14 +4307,20 @@ class MainWindow(QMainWindow):
                 "输出数据": dynam_out,
                 "转换公式": formulas,
             }
-            def _conv(o):
-                if isinstance(o, np.generic):
-                    return o.item()
-                if isinstance(o, np.ndarray):
-                    return o.tolist()
-                return str(o)
-            Path(path).write_text(
-                json.dumps(data, ensure_ascii=False, indent=2, default=_conv), encoding="utf-8")
+            if DOCX_EXPORT and path.lower().endswith(".docx"):
+                DOCX_EXPORT.dump_dict_docx(
+                    path, "计算存档",
+                    {k: v for k, v in data.items() if isinstance(v, dict)},
+                    subtitle=f"档案 {self.profile_name} · {APP_VERSION} · 数据 + 整套转换公式")
+            else:
+                def _conv(o):
+                    if isinstance(o, np.generic):
+                        return o.item()
+                    if isinstance(o, np.ndarray):
+                        return o.tolist()
+                    return str(o)
+                Path(path).write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2, default=_conv), encoding="utf-8")
             QMessageBox.information(self, "已保存", f"计算存档已保存到：\n{path}")
         except Exception as ex:
             QMessageBox.warning(self, "保存失败", str(ex))
@@ -4320,7 +4347,9 @@ class MainWindow(QMainWindow):
                 rows = []
                 for i, (nm, k) in enumerate(zip(names, pose_keys)):
                     fml, _ = DOCX_EXPORT.formula_for(k)
-                    rows.append((nm, f"绝对 {res.pose[i]:.8f}\n相对Δ {res.delta_pose[i]:.8f}", fml))
+                    rows.append((f"{i+1} {nm}",
+                                 f"绝对 {res.pose[i]:.8f}\n相对Δ {res.delta_pose[i]:.8f}",
+                                 DOCX_EXPORT.concretize(fml, i + 1)))
                 DOCX_EXPORT.add_formula_table(doc, rows)
 
                 doc.add_heading("二、各缸长度与残差", level=1)
@@ -4330,19 +4359,22 @@ class MainWindow(QMainWindow):
                 f_jnt, _ = DOCX_EXPORT.formula_for("out_joint")
                 rows2 = []
                 for i in range(6):
-                    rows2.append((f"缸{i+1}",
+                    n = i + 1
+                    rows2.append((f"{n} 缸",
                                   f"输入 {res.lengths[i]-res.residuals[i]:.4f} mm\n"
                                   f"反算 {res.lengths[i]:.4f} mm\n"
                                   f"残差 {res.residuals[i]:+.3e} mm\n"
                                   f"摆角 {ac[i]:.3f}°",
-                                  f"缸长：{f_len}\n残差：{f_res}\n摆角：{f_jnt}"))
+                                  f"缸长：{DOCX_EXPORT.concretize(f_len, n)}\n"
+                                  f"残差：{DOCX_EXPORT.concretize(f_res, n)}\n"
+                                  f"摆角：{DOCX_EXPORT.concretize(f_jnt, n)}"))
                 DOCX_EXPORT.add_formula_table(doc, rows2)
 
-                doc.add_heading("三、求解状态", level=1)
+                doc.add_heading("三、求解状态（0=正常 1=警告 2=错误）", level=1)
                 for line in (f"结构：{self.config.structure}",
-                             f"状态：{'收敛' if res.converged else '未收敛'}",
+                             f"状态：{DOCX_EXPORT.status_code('✓' if res.converged else '⚠未收敛')}",
                              f"最大残差：{res.max_error:.3e} mm",
-                             f"铰点校验：{res.joint_warning or '通过'}"):
+                             f"铰点校验：{DOCX_EXPORT.status_code(res.joint_warning or '✓通过')}"):
                     doc.add_paragraph(line)
                 doc.add_heading("附：核心公式", level=1)
                 for k, label in (("fk_leg_i", "缸长正算 L_i"),
@@ -4381,7 +4413,7 @@ class MainWindow(QMainWindow):
         """导出全部数据：档案/平台参数、电缸规格、限位、输入、正逆解、动态与批量结果。"""
         path, _ = QFileDialog.getSaveFileName(
             self, "导出全部数据", export_path(f"{self.profile_name}_全部数据.json"),
-            "JSON (*.json);;CSV (*.csv)")
+            "JSON (*.json);;CSV (*.csv);;Word 文档 (*.docx)")
         if not path:
             return
         try:
@@ -4394,6 +4426,10 @@ class MainWindow(QMainWindow):
                     for section, kv in data.items():
                         for k, v in kv.items():
                             w.writerow([section, k, v])
+            elif DOCX_EXPORT and path.lower().endswith(".docx"):
+                DOCX_EXPORT.dump_dict_docx(
+                    path, "全部数据", data,
+                    subtitle=f"档案 {self.profile_name} · {APP_VERSION} · 参数与结果汇总")
             else:
                 import json
                 def _conv(o):
@@ -4655,7 +4691,8 @@ class MainWindow(QMainWindow):
                 over = (res.lengths[i] < limits[i, 0] - 1e-6 or
                         res.lengths[i] > limits[i, 1] + 1e-6)
                 self.ik_table.setItem(i, 0, QTableWidgetItem(f"缸 {i+1}"))
-                c1 = QTableWidgetItem(f"{res.lengths[i]:.4f}" + ("  ⚠" if over else ""))
+                c1 = QTableWidgetItem(f"{res.lengths[i]:.4f}" +
+                                      ("  " + DOCX_EXPORT.status_code("⚠") if over else ""))
                 c2 = QTableWidgetItem(f"{res.lengths[i]-ref[i]:+.4f}")
                 if over:
                     c1.setForeground(QBrush(QColor(theme.danger)))
@@ -4783,10 +4820,11 @@ class MainWindow(QMainWindow):
                         res = solver.forward(vals, strategy="home")
                         rows.append(([f"{x:+.4f}" for x in res.delta_pose] +
                                      [f"{res.max_error:.2e}",
-                                      "⚠超限" if np.any(res.joint_violations) else "正常",
-                                      "收敛" if res.converged else "未收敛"]))
+                                      DOCX_EXPORT.status_code("⚠超限" if np.any(res.joint_violations) else "✓正常"),
+                                      DOCX_EXPORT.status_code("✓收敛" if res.converged else "⚠未收敛")]))
                     except Exception as ex:
-                        rows.append(["—"] * 6 + ["—", "—", "错误"])
+                        rows.append(["—"] * 6 + ["—", DOCX_EXPORT.status_code("✗错误"),
+                                                 DOCX_EXPORT.status_code("✗错误")])
                         errors.append((idx + 1, str(ex)))
                     self.progress.emit(idx + 1, len(lines))
                 self.finished.emit(rows, errors)
@@ -4857,16 +4895,21 @@ class MainWindow(QMainWindow):
                     cells = t.add_row().cells
                     for c in range(self.batch_table.columnCount()):
                         item = self.batch_table.item(r, c)
-                        cells[c].text = item.text() if item else ""
-                doc.add_heading("二、各列计算公式", level=1)
+                        txt = item.text() if item else ""
+                        if c == 9:   # 状态列符号 → 数字等级
+                            txt = DOCX_EXPORT.status_code(txt) or txt
+                        cells[c].text = txt
+                doc.add_heading("二、各列计算公式（0=正常 1=警告 2=错误）", level=1)
                 rows = []
                 for c, h in enumerate(headers):
                     fml, _ = DOCX_EXPORT.formula_for(kmap.get(c, ""))
                     if c == 0:
                         fml = "输入行序号，无公式。"
                     elif c == 9:
-                        fml = "由行程、摆角、残差与收敛状态综合判定。"
-                    rows.append((h, "—", fml))
+                        fml = "状态等级：0=正常 1=警告 2=错误。"
+                    else:
+                        fml = DOCX_EXPORT.concretize(fml, c)  # 按列序对应 X/Y/Z/R/P/Y
+                    rows.append((f"{c} {h}", "—", fml))
                 DOCX_EXPORT.add_formula_table(doc, rows)
                 doc.add_heading("附：核心公式", level=1)
                 for k, label in (("fk_leg_i", "缸长正算 L_i"),
