@@ -38,6 +38,10 @@ from profile_manager import ProfileManager
 from theme import ThemeManager, build_style, apply_palette
 from hints import HintDialog, make_hint_button
 from viewport3d import Viewport3D
+try:
+    import docx_export as DOCX_EXPORT          # 数值结果导出为带公式的 Word
+except Exception:                              # 缺 python-docx 时回退 CSV
+    DOCX_EXPORT = None
 
 APP_TITLE = "六自由度姿态解算"
 APP_VERSION = "v3.0"
@@ -2846,7 +2850,7 @@ class MainWindow(QMainWindow):
         self.fk_table.setFixedHeight(185); vl.addWidget(self.fk_table)
 
         er = QHBoxLayout()
-        for text, slot in [("导出结果 CSV", self.export_fk_csv),
+        for text, slot in [("导出结果 (Word)", self.export_fk_csv),
                            ("保存计算存档", self.export_calculation_archive),
                            ("复制结果", self.copy_fk_result)]:
             b = QPushButton(text); b.clicked.connect(slot); er.addWidget(b)
@@ -3057,7 +3061,7 @@ class MainWindow(QMainWindow):
         b_sample = QPushButton("工作空间采样"); b_sample.setObjectName("primary")
         b_sample.clicked.connect(self.sample_workspace)
         b_png = QPushButton("导出 PNG"); b_png.clicked.connect(self.export_workspace_png)
-        b_csv = QPushButton("导出 CSV"); b_csv.clicked.connect(self.export_workspace_csv)
+        b_csv = QPushButton("导出点位 (Word)"); b_csv.clicked.connect(self.export_workspace_csv)
         ws_row.addWidget(b_sample); ws_row.addWidget(b_png); ws_row.addWidget(b_csv)
         # 状态与问号同一行，避免多占一行挤压主视口
         self.ws_status = label("未采样。", "caption", wrap=True)
@@ -3332,7 +3336,7 @@ class MainWindow(QMainWindow):
         br = QHBoxLayout()
         b1 = QPushButton("导入数据文件"); b1.clicked.connect(self.import_batch_file); br.addWidget(b1)
         b2 = QPushButton("批量求解"); b2.setObjectName("primary"); b2.clicked.connect(self.run_batch); br.addWidget(b2)
-        b3 = QPushButton("导出结果 CSV"); b3.clicked.connect(self.export_batch_csv); br.addWidget(b3)
+        b3 = QPushButton("导出结果 (Word)"); b3.clicked.connect(self.export_batch_csv); br.addWidget(b3)
         br.addWidget(make_hint_button("batch_async"))
         br.addStretch(); l.addLayout(br); root.addWidget(c)
 
@@ -3509,7 +3513,9 @@ class MainWindow(QMainWindow):
           • <b>推力</b>：需先填「负载质量 + 平台自重」，用雅可比转置把重力与惯性力映射到 6 根缸，
           给出各缸推力与整体合力；超过额定推力会告警。<br>
           • <b>导出全部数据</b>：顶栏按钮可一次性导出档案参数、电缸规格、限位、输入输出、
-          正逆解、动态量与批量结果为 JSON 或 CSV。
+          正逆解、动态量与批量结果为 JSON 或 CSV。<br>
+          • <b>数值结果导出 Word</b>：正解结果、批量结果、工作空间点位的「导出」按钮默认生成
+          <b>.docx</b>，每个数据项附计算公式与说明（与问号帮助同源）；缺少 Word 库时自动回退 CSV。
         </div>
         <h2>参考项目与算法来源</h2>
         <p>本项目独立实现算法思路，参考下列开源项目（点击名称在浏览器打开）。</p>
@@ -3789,18 +3795,57 @@ class MainWindow(QMainWindow):
             self.ws_status.setText(f"已导出当前视口 PNG（含机构与点云）：{path}")
 
     def export_workspace_csv(self):
+        """工作空间点云导出：优先 Word(带公式)，缺库时回退 CSV。"""
         if getattr(self, "_ws_points6", None) is None:
             QMessageBox.information(self, "提示", "请先采样工作空间点云。")
             return
-        path, _ = QFileDialog.getSaveFileName(self, "导出工作空间 CSV", export_path("workspace.csv"),
-                                              "CSV 文件 (*.csv)")
-        if path:
-            pts = self._ws_points6
-            with open(path, "w", encoding="utf-8-sig") as fp:
-                fp.write("X_mm,Y_mm,Z_mm,Roll_deg,Pitch_deg,Yaw_deg\n")
+        pts = self._ws_points6
+        default_name = "workspace.docx" if DOCX_EXPORT else "workspace.csv"
+        filt = ("Word 文档 (*.docx)" if DOCX_EXPORT else "CSV 文件 (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, "导出工作空间", export_path(default_name), filt)
+        if not path: return
+        if DOCX_EXPORT and path.lower().endswith(".docx"):
+            try:
+                doc = DOCX_EXPORT.new_document(
+                    "工作空间采样结果",
+                    f"共 {len(pts)} 个可行位姿 · 按当前行程与摆角约束采样")
+                doc.add_heading("一、可行位姿点云", level=1)
+                t = doc.add_table(rows=1, cols=6)
+                t.style = "Light Grid Accent 1"
+                for c, h in enumerate(["X (mm)", "Y (mm)", "Z (mm)",
+                                       "Roll (°)", "Pitch (°)", "Yaw (°)"]):
+                    t.rows[0].cells[c].text = h
                 for row in pts:
-                    fp.write(",".join(f"{v:.6f}" for v in row) + "\n")
-            self.ws_status.setText(f"已导出 CSV：{path}")
+                    cells = t.add_row().cells
+                    for c, v in enumerate(row):
+                        cells[c].text = f"{v:.6f}"
+                doc.add_heading("二、各列含义与公式", level=1)
+                kmap = ["out_x", "out_y", "out_z", "out_roll", "out_pitch", "out_yaw"]
+                labels = ["X 纵荡", "Y 横荡", "Z 升沉", "Roll", "Pitch", "Yaw"]
+                rows = []
+                for k, lab in zip(kmap, labels):
+                    fml, _ = DOCX_EXPORT.formula_for(k)
+                    rows.append((lab, "见上表", fml))
+                DOCX_EXPORT.add_formula_table(doc, rows)
+                doc.add_heading("附：采样判据", level=1)
+                for k, label in (("fk_leg_i", "缸长约束 L_i ∈ [L_min, L_max]"),
+                                 ("out_joint", "节点摆角 θ_i ≤ 许用值"),
+                                 ("perf_svd", "可操作性（点云配色依据）")):
+                    DOCX_EXPORT.add_formula_block(doc, k, label)
+                doc.save(path)
+                self.ws_status.setText(f"已导出 Word：{path}")
+                return
+            except Exception as ex:
+                if QMessageBox.question(
+                        self, "Word 导出失败", f"{ex}\n\n是否改用 CSV 格式导出？",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    return
+                path = path[:-5] + ".csv" if path.lower().endswith(".docx") else path
+        with open(path, "w", encoding="utf-8-sig") as fp:
+            fp.write("X_mm,Y_mm,Z_mm,Roll_deg,Pitch_deg,Yaw_deg\n")
+            for row in pts:
+                fp.write(",".join(f"{v:.6f}" for v in row) + "\n")
+        self.ws_status.setText(f"已导出 CSV：{path}")
 
     def jog_move(self, dof: int, sign: int):
         """点动：沿指定自由度移动一小步 → 逆解 → 下发。"""
@@ -4254,11 +4299,68 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "保存失败", str(ex))
 
     def export_fk_csv(self):
+        """正解结果导出：优先 Word(带公式)，python-docx 缺失/失败时回退 CSV。"""
         if self.last_fk is None:
             QMessageBox.information(self, "无结果", "请先执行正解计算。"); return
-        path, _ = QFileDialog.getSaveFileName(self, "导出结果", export_path("pose_result.csv"), "CSV (*.csv)")
-        if not path: return
         res = self.last_fk
+        default_name = "pose_result.docx" if DOCX_EXPORT else "pose_result.csv"
+        filt = ("Word 文档 (*.docx)" if DOCX_EXPORT else "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, "导出结果", export_path(default_name), filt)
+        if not path: return
+        if DOCX_EXPORT and path.lower().endswith(".docx"):
+            try:
+                doc = DOCX_EXPORT.new_document(
+                    "姿态正解结果",
+                    f"结构 {self.config.structure} · "
+                    f"{'已收敛' if res.converged else '未收敛'} · 最大残差 {res.max_error:.3e} mm")
+                doc.add_heading("一、平台位姿", level=1)
+                pose_keys = ["out_x", "out_y", "out_z", "out_roll", "out_pitch", "out_yaw"]
+                names = ["X 纵荡 (mm)", "Y 横荡 (mm)", "Z 升沉 (mm)",
+                         "Roll (°)", "Pitch (°)", "Yaw (°)"]
+                rows = []
+                for i, (nm, k) in enumerate(zip(names, pose_keys)):
+                    fml, _ = DOCX_EXPORT.formula_for(k)
+                    rows.append((nm, f"绝对 {res.pose[i]:.8f}\n相对Δ {res.delta_pose[i]:.8f}", fml))
+                DOCX_EXPORT.add_formula_table(doc, rows)
+
+                doc.add_heading("二、各缸长度与残差", level=1)
+                ab, ap, ac = self.solver.joint_angles(res.pose)
+                f_len, _ = DOCX_EXPORT.formula_for("out_length")
+                f_res, _ = DOCX_EXPORT.formula_for("out_residual")
+                f_jnt, _ = DOCX_EXPORT.formula_for("out_joint")
+                rows2 = []
+                for i in range(6):
+                    rows2.append((f"缸{i+1}",
+                                  f"输入 {res.lengths[i]-res.residuals[i]:.4f} mm\n"
+                                  f"反算 {res.lengths[i]:.4f} mm\n"
+                                  f"残差 {res.residuals[i]:+.3e} mm\n"
+                                  f"摆角 {ac[i]:.3f}°",
+                                  f"缸长：{f_len}\n残差：{f_res}\n摆角：{f_jnt}"))
+                DOCX_EXPORT.add_formula_table(doc, rows2)
+
+                doc.add_heading("三、求解状态", level=1)
+                for line in (f"结构：{self.config.structure}",
+                             f"状态：{'收敛' if res.converged else '未收敛'}",
+                             f"最大残差：{res.max_error:.3e} mm",
+                             f"铰点校验：{res.joint_warning or '通过'}"):
+                    doc.add_paragraph(line)
+                doc.add_heading("附：核心公式", level=1)
+                for k, label in (("fk_leg_i", "缸长正算 L_i"),
+                                 ("fk_tol", "正解收敛判据"),
+                                 ("out_rotation", "旋转矩阵 R"),
+                                 ("out_residual", "长度残差 r_i")):
+                    DOCX_EXPORT.add_formula_block(doc, k, label)
+                doc.save(path)
+                QMessageBox.information(self, "已导出 Word", path)
+                return
+            except Exception as ex:
+                if QMessageBox.question(
+                        self, "Word 导出失败",
+                        f"{ex}\n\n是否改用 CSV 格式导出？",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    return
+                path = path[:-5] + ".csv" if path.lower().endswith(".docx") else path
+        # CSV 回退（原逻辑）
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             w.writerow(["项目", "X_mm", "Y_mm", "Z_mm", "Roll_deg", "Pitch_deg", "Yaw_deg"])
@@ -4273,7 +4375,7 @@ class MainWindow(QMainWindow):
             w.writerow([])
             w.writerow(["结构", self.config.structure, "状态", "收敛" if res.converged else "未收敛",
                         "最大残差mm", f"{res.max_error:.3e}", "铰点校验", res.joint_warning])
-        QMessageBox.information(self, "已导出", path)
+        QMessageBox.information(self, "已导出 CSV", path)
 
     def export_all(self):
         """导出全部数据：档案/平台参数、电缸规格、限位、输入、正逆解、动态与批量结果。"""
@@ -4728,18 +4830,66 @@ class MainWindow(QMainWindow):
         self._batch_thread.quit(); self._batch_thread.wait(1000)
 
     def export_batch_csv(self):
+        """批量结果导出：优先 Word(带公式)，缺库时回退 CSV。"""
         if self.batch_table.rowCount() == 0:
             QMessageBox.information(self, "提示", "请先执行批量求解。"); return
-        path, _ = QFileDialog.getSaveFileName(self, "导出批量结果", export_path("batch_result.csv"), "CSV (*.csv)")
+        default_name = "batch_result.docx" if DOCX_EXPORT else "batch_result.csv"
+        filt = ("Word 文档 (*.docx)" if DOCX_EXPORT else "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, "导出批量结果", export_path(default_name), filt)
         if not path: return
+        headers = [self.batch_table.horizontalHeaderItem(c).text()
+                   for c in range(self.batch_table.columnCount())]
+        if DOCX_EXPORT and path.lower().endswith(".docx"):
+            try:
+                doc = DOCX_EXPORT.new_document(
+                    "批量姿态解算结果",
+                    f"共 {self.batch_table.rowCount()} 组数据 · 正解结果逐行列出")
+                # 位姿列公式映射
+                kmap = {1: "out_x", 2: "out_y", 3: "out_z",
+                        4: "out_roll", 5: "out_pitch", 6: "out_yaw",
+                        7: "out_maxerr", 8: "out_joint"}
+                doc.add_heading("一、结果数据表", level=1)
+                t = doc.add_table(rows=1, cols=self.batch_table.columnCount())
+                t.style = "Light Grid Accent 1"
+                for c, h in enumerate(headers):
+                    t.rows[0].cells[c].text = h
+                for r in range(self.batch_table.rowCount()):
+                    cells = t.add_row().cells
+                    for c in range(self.batch_table.columnCount()):
+                        item = self.batch_table.item(r, c)
+                        cells[c].text = item.text() if item else ""
+                doc.add_heading("二、各列计算公式", level=1)
+                rows = []
+                for c, h in enumerate(headers):
+                    fml, _ = DOCX_EXPORT.formula_for(kmap.get(c, ""))
+                    if c == 0:
+                        fml = "输入行序号，无公式。"
+                    elif c == 9:
+                        fml = "由行程、摆角、残差与收敛状态综合判定。"
+                    rows.append((h, "—", fml))
+                DOCX_EXPORT.add_formula_table(doc, rows)
+                doc.add_heading("附：核心公式", level=1)
+                for k, label in (("fk_leg_i", "缸长正算 L_i"),
+                                 ("out_residual", "长度残差 r_i"),
+                                 ("out_maxerr", "最大残差"),
+                                 ("out_joint", "节点摆角 θ_i")):
+                    DOCX_EXPORT.add_formula_block(doc, k, label)
+                doc.save(path)
+                QMessageBox.information(self, "已导出 Word", path)
+                return
+            except Exception as ex:
+                if QMessageBox.question(
+                        self, "Word 导出失败", f"{ex}\n\n是否改用 CSV 格式导出？",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    return
+                path = path[:-5] + ".csv" if path.lower().endswith(".docx") else path
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow([self.batch_table.horizontalHeaderItem(c).text()
-                        for c in range(self.batch_table.columnCount())])
+            w.writerow(headers)
             for r in range(self.batch_table.rowCount()):
                 w.writerow([self.batch_table.item(r, c).text() if self.batch_table.item(r, c) else ""
                             for c in range(self.batch_table.columnCount())])
-        QMessageBox.information(self, "已导出", path)
+        QMessageBox.information(self, "已导出 CSV", path)
 
 
 # ==================== 应用入口 ====================
