@@ -65,6 +65,21 @@ FIELDS_BY_KEY = {f.key: f for f in FIELDS}
 NECESSARY_KEYS = [f.key for f in FIELDS if f.necessary]
 DERIVED_FIELDS = sorted([f for f in FIELDS if f.derived], key=lambda x: x.level)
 
+# 电缸规格页「关键参数」高亮集合：实际参与限位/解算/校核/静载计算的参数。
+# 未列入的项仅作铭牌记录与导出，不参与数值计算，用普通输入框区分。
+IMPORTANT_KEYS = frozenset({
+    "stroke",           # 有效行程 → 缸长限位、工作空间、各动作最大值
+    "rated_force",      # 额定推力 → 安全静载、推力校核、额定转矩
+    "screw_lead",       # 丝杆导程 → 电机圈数、转速/扭矩换算
+    "rated_speed",      # 额定线速度 → 速度校核回退、功率/转速
+    "peak_speed",       # 最大线速度 → 超速校核优先值
+    "payload_mass",     # 负载质量 → 推力估算/动力学
+    "platform_mass",    # 平台自重 → 推力估算/动力学/静载自重力
+    "rated_torque",     # 额定转矩 → 电机扭矩超额定校核
+    "torque_constant",  # 转矩常数 → 电流校核/调试前置
+    "rated_voltage",    # 额定电压 → 调试模式前置条件
+})
+
 # 调试前置校验的影响说明（非必要项缺失时提示会影响哪些数据）
 _IMPACT = {
     "peak_force": "峰值推力校核与瞬时过载提示不可用",
