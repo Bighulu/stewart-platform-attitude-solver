@@ -25,12 +25,14 @@ from PySide6.QtWidgets import (
     QComboBox, QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView,
     QFileDialog, QMessageBox, QPlainTextEdit, QCheckBox, QRadioButton, QFrame, QScrollArea,
     QButtonGroup, QStackedWidget, QDialog, QToolButton, QInputDialog, QProgressBar,
+    QSizePolicy,
 )
 
 from kinematics import PlatformConfig, StewartKinematics, default_config, STRUCTURES, quat_from_pose, pose_from_quat, effective_speed_cap
 from actuator_specs import (
     FIELDS, FIELDS_BY_KEY, DERIVED_FIELDS, recompute, validate_debug_prerequisites,
-    EFFICIENCY, EXTRA_FIELDS, EXTRA_BY_KEY, UI_ORDER_KEYS, motor_revolutions, motor_torque,
+    EFFICIENCY, EXTRA_FIELDS, EXTRA_BY_KEY, UI_ORDER_KEYS, IMPORTANT_KEYS,
+    motor_revolutions, motor_torque,
 )
 from shiboken6 import isValid as shiboken_valid
 from device_link import DeviceLinkDetector, LinkState
@@ -44,7 +46,7 @@ except Exception:                              # 缺 python-docx 时回退 CSV
     DOCX_EXPORT = None
 
 APP_TITLE = "六自由度姿态解算"
-APP_VERSION = "v3.0"
+APP_VERSION = "v3.1"
 REPO_OWNER = "Bighulu"                     # GitHub 用户名
 REPO_NAME = "stewart-platform-attitude-solver"
 REPO_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}"
@@ -428,6 +430,31 @@ def card(title=None, tint=None):
     if title:
         lay.addWidget(label(title, "headline"))
     return frame, lay
+
+
+def compute_static_safe_loads(solver, f_rated, labels):
+    """按单缸额定推力计算六轴极限位姿安全静载并填入 labels，返回状态说明。"""
+    f = float(f_rated or 0)
+    if f <= 0:
+        f = float(getattr(solver.cfg, "rated_force", 0) or
+                  getattr(solver.cfg, "max_force", 0) or 0)
+    if f <= 0:
+        return "⚠ 请先填写单缸额定推力（N），再计算安全静载。"
+    details = solver.static_payload_details(f_rated=f)
+    for lab, d in zip(labels, details):
+        lab.setText(f"{d['safe_kg']:.1f}")
+    names = ["X 纵荡", "Y 横荡", "Z 升沉", "Roll", "Pitch", "Yaw"]
+    worst = min(details, key=lambda d: d["safe_kg"])
+    return (f"✓ 单缸额定推力 {f:g} N；最保守 {names[worst['dof']]} "
+            f"{worst['safe_kg']:.1f} kg（限制缸 #{worst['limiting_leg']}，"
+            f"已计平台自重 {worst['self_weight_kg']:g} kg、两端极限与最不利载荷方位）。")
+
+
+STATIC_LOAD_NOTE = (
+    "说明：各轴取正/负可达极限端点，施加竖直静重力 m·g（平移轴居中，"
+    "转动轴取平台边缘最不利方位），由虚功 Jᵀf = −w 逐缸解 |f| ≤ 额定推力，"
+    "取最先达到额定的缸为上限；结果为理论极限（未计安全系数），实际选型建议按 1.5~2 折减。"
+)
 
 
 def param_cell(text, hint_key, widget):
@@ -906,10 +933,6 @@ class NewProfileDialog(QDialog):
             e = num_edit("0", 100)
             ag.addWidget(param_cell(text, hint_key, e), row, col)
             self.act_edits[key] = e
-        self.zero_ref_combo = QComboBox()
-        self.zero_ref_combo.addItem("零位 = 行程最低位", "lowest")
-        self.zero_ref_combo.addItem("零位 = 行程中间位", "middle")
-        ag.addWidget(param_cell("零位定义", "act_zero_ref", self.zero_ref_combo), 3, 1)
         ac.addLayout(ag)
         lay.addWidget(act_card)
 
@@ -918,8 +941,8 @@ class NewProfileDialog(QDialog):
         lim_card, lc = card("限位保护（0 = 不限制）", tint="output")
         self.lim_edits = {}
         lim_fields = [
-            ("行程下限 ΔL (mm)", "min_length", "stroke"),
-            ("行程上限 ΔL (mm)", "max_length", "stroke"),
+            ("最低位余量 (mm)", "min_length", "stroke"),
+            ("最高位余量 (mm)", "max_length", "stroke"),
             ("最大平移 (mm)", "max_translation", "max_translation"),
             ("最大倾角 (°)", "max_tilt", "max_tilt"),
         ]
@@ -960,7 +983,6 @@ class NewProfileDialog(QDialog):
         try:
             self.result_specs = {k: float(e.text() or 0) for k, e in self.act_edits.items()}
             self.result_limits = {k: float(e.text() or 0) for k, e in self.lim_edits.items()}
-            self.result_zero_ref = self.zero_ref_combo.currentData()
         except ValueError:
             QMessageBox.warning(self, "数值无效", "电缸规格和限位都需要填写数字（可填 0）。"); return
         self.result_name = name
@@ -1066,18 +1088,51 @@ class Launcher(QMainWindow):
     def _profile_card(self, p):
         frame = QFrame(); frame.setObjectName("card")
         lay = QHBoxLayout(frame); lay.setContentsMargins(20, 16, 16, 16)
+        lay.setSpacing(12)
+        # 左侧信息可伸缩但可压缩（minimumWidth=0 是关键：否则 QLabel 的
+        # minimumSizeHint 会按完整文本计算，把右侧按钮挤出窗口）
         left = QVBoxLayout(); left.setSpacing(4)
-        left.addWidget(label(p["name"], "headline"))
+        name_lab = label(p["name"], "headline")
+        name_lab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        name_lab.setMinimumWidth(0)
+        left.addWidget(name_lab)
         spec = STRUCTURES.get(p["structure"], STRUCTURES["SPU"])
-        left.addWidget(label(f"{spec.label}   ·   修改于 {p['modified']}", "caption"))
+        meta_lab = label(f"{spec.label}   ·   修改于 {p['modified']}", "caption")
+        meta_lab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        meta_lab.setMinimumWidth(0)
+        left.addWidget(meta_lab)
         if p["note"]:
-            left.addWidget(label(p["note"], "caption"))
-        lay.addLayout(left); lay.addStretch()
-        b_open = QPushButton("打开"); b_open.clicked.connect(lambda: self.app_ref.open_profile(p["name"]))
-        b_export = QPushButton("导出包"); b_export.clicked.connect(lambda: self.export_profile(p["name"]))
-        b_del = QPushButton("删除"); b_del.setObjectName("danger")
+            # 备注按固定像素宽度 elide，完整内容放工具提示；超长备注不再撑破布局
+            note_text = " ".join(str(p["note"]).split())
+            note_lab = label(note_text, "caption")
+            note_lab.setToolTip(note_text)
+            note_lab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            note_lab.setMinimumWidth(0)
+            note_lab.setMaximumWidth(320)
+            fm = note_lab.fontMetrics()
+            note_lab.setText(fm.elidedText(note_text, Qt.ElideRight, 320))
+            left.addWidget(note_lab)
+        left_w = QWidget(); left_w.setLayout(left)
+        left_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        left_w.setMinimumWidth(0)
+        lay.addWidget(left_w, 1)
+        # 三个按钮固定尺寸、不可被压缩，始终可见可点
+        def fixed_btn(text, name=None):
+            b = QPushButton(text)
+            if name:
+                b.setObjectName(name)
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            b.setMinimumWidth(72)
+            return b
+        b_open = fixed_btn("打开", "primary")
+        b_open.setToolTip(f"打开档案「{p['name']}」")
+        b_open.clicked.connect(lambda: self.app_ref.open_profile(p["name"]))
+        b_export = fixed_btn("导出包")
+        b_export.clicked.connect(lambda: self.export_profile(p["name"]))
+        b_del = fixed_btn("删除", "danger")
         b_del.clicked.connect(lambda: self.delete_profile(p["name"]))
-        lay.addWidget(b_open); lay.addWidget(b_export); lay.addWidget(b_del)
+        for b in (b_open, b_export, b_del):
+            lay.addWidget(b)
         return frame
 
     def import_profile(self):
@@ -1131,7 +1186,6 @@ class Launcher(QMainWindow):
                 setattr(cfg, k, v)
             for k, v in dlg.result_limits.items():
                 setattr(cfg, k, v)
-            cfg.zero_reference = dlg.result_zero_ref
             self.manager.save(dlg.result_name, cfg.to_dict(), dlg.result_note)
             self.refresh()
             self.app_ref.open_profile(dlg.result_name)
@@ -1147,10 +1201,10 @@ class Launcher(QMainWindow):
 # ==================== 电缸管理窗口 ====================
 
 class ActuatorDialog(QDialog):
-    """独立电缸管理窗口：整体配置 + 各动作安全载荷计算。
+    """独立电缸管理窗口：整体配置 + 各动作极限位姿静载计算。
 
-    整体配置写回 config；有额定推力时按雅可比虚功原理计算六个动作
-    方向的安全载荷，排版参考正解结果页的指标卡网格。
+    整体配置写回 config；点右侧计算按钮按单缸额定推力与极限位姿
+    竖直静载计算六个动作方向的安全静载质量。
     """
 
     def __init__(self, main_window, parent=None):
@@ -1169,7 +1223,7 @@ class ActuatorDialog(QDialog):
         head = QHBoxLayout()
         hb = QVBoxLayout(); hb.setSpacing(3)
         hb.addWidget(label("电缸管理与安全载荷", "largeTitle"))
-        hb.addWidget(label("设置整机电缸规格；填写额定推力后自动计算六轴各动作的安全载荷", "caption"))
+        hb.addWidget(label("设置整机电缸规格；按单缸额定推力计算各轴极限位姿静载", "caption"))
         head.addLayout(hb); head.addStretch()
         root.addLayout(head)
 
@@ -1205,20 +1259,15 @@ class ActuatorDialog(QDialog):
                 e = QLineEdit(str(val)); e.setFixedWidth(120)
             else:
                 e = num_edit(getattr(self.cfg, key, 0) if hasattr(self.cfg, key) else 0, 100)
+            if key in IMPORTANT_KEYS:
+                e.setObjectName("calcInput")
             self.g_edits[key] = e
             gg.addWidget(param_cell(text, hk, e), row, col)
         gl.addLayout(gg)
 
-        # 零位定义
-        zr = QHBoxLayout(); zr.addWidget(label("零位定义"))
-        zr.addWidget(make_hint_button("act_zero_ref"))
-        self.zero_combo = QComboBox()
-        self.zero_combo.addItem("零位 = 行程最低位", "lowest")
-        self.zero_combo.addItem("零位 = 行程中间位", "middle")
-        self.zero_combo.setCurrentIndex(0 if self.cfg.zero_reference == "lowest" else 1)
-        zr.addWidget(self.zero_combo); zr.addStretch(); gl.addLayout(zr)
+        gl.addWidget(label("零位固定为电缸行程中点（无需选择）。", "caption", wrap=True))
 
-        b_calc = QPushButton("应用并计算安全载荷  →"); b_calc.setObjectName("primary")
+        b_calc = QPushButton("应用电缸规格  →"); b_calc.setObjectName("primary")
         b_calc.clicked.connect(self._save_and_calc); gl.addWidget(b_calc)
         self.g_status = label("修改规格后点上方按钮计算。", "caption", wrap=True); gl.addWidget(self.g_status)
         left.addWidget(glob)
@@ -1233,7 +1282,8 @@ class ActuatorDialog(QDialog):
         # ---- 右：安全载荷结果（排版同正解结果页） ----
         right = QVBoxLayout(); right.setSpacing(12)
         out, ol = card("六轴各动作安全载荷", tint="output")
-        ol.addWidget(label("额定推力约束下，各动作方向可安全承载的负载质量（kg）", "caption", wrap=True))
+        ol.addWidget(label("单缸额定推力约束下，各动作至极限位姿时可安全承载的静载质量（kg）",
+                           "caption", wrap=True))
         load_grid = QGridLayout(); load_grid.setSpacing(9)
         self.safe_labels = []
         load_defs = [
@@ -1241,12 +1291,17 @@ class ActuatorDialog(QDialog):
             ("Roll 横滚", "out_roll"), ("Pitch 俯仰", "out_pitch"), ("Yaw 偏航", "out_yaw"),
         ]
         for idx, (nm, hk) in enumerate(load_defs):
-            mc, mv = metric_card(nm, hk, "kg", note="安全载荷 kg")
+            mc, mv = metric_card(nm, hk, "kg", note="安全静载 kg")
             load_grid.addWidget(mc, idx // 2, idx % 2)
             self.safe_labels.append(mv)
         ol.addLayout(load_grid)
-        ol.addWidget(label("说明：按虚功原理 F=pinv(Jᵀ)·w，取最先达到额定推力的缸为上限；"
-                           "转动方向按平台等效半径折算为边缘质量。", "caption", wrap=True))
+        b_safe = QPushButton("计算各动作最大静载  →"); b_safe.setObjectName("primary")
+        b_safe.clicked.connect(self._calc_static_safe_loads)
+        ol.addWidget(b_safe)
+        self.safe_status = label("点击上方按钮，按单缸额定推力与极限位姿静载计算。",
+                                 "caption", wrap=True)
+        ol.addWidget(self.safe_status)
+        ol.addWidget(label(STATIC_LOAD_NOTE, "caption", wrap=True))
         right.addWidget(out); right.addStretch()
 
         body.addLayout(right, stretch=6)
@@ -1257,8 +1312,8 @@ class ActuatorDialog(QDialog):
         b_cancel = QPushButton("关闭"); b_cancel.clicked.connect(self.reject)
         blo.addWidget(b_cancel)
         root.addLayout(blo)
-        # 初次打开先算一次
-        self._update_safe_labels()
+        for lab in self.safe_labels:
+            lab.setText("—")
         # 连接本窗口所有问号按钮（独立对话框不会被主窗口的统一连接覆盖）
         theme = self.mw.app_ref.theme_mgr.theme
         for btn in self.findChildren(QToolButton):
@@ -1270,13 +1325,12 @@ class ActuatorDialog(QDialog):
         frameless(self, "电缸管理")
 
     def _build_motor_params(self, parent_layout):
-        """电机学参数 15 项：机械/电气/派生三组，派生项自动回填。"""
+        """电机学参数 15 项：机械/电气/派生三组，全部手动输入（无自动回填）。"""
         self.motor_edits = {}
-        self._auto_buttons = {}
         groups = [
             ("mechanical", "机械规格（导程/推力/速度）", "input"),
             ("electrical", "电气参数（电压/电流/转矩常数）", "view"),
-            ("derived", "派生计算（公式自动填入）", "output"),
+            ("derived", "派生参数（手动填写，与其他功能关联）", "output"),
         ]
         for gkey, gtitle, tint in groups:
             gcard, gcl = card(gtitle, tint=tint)
@@ -1285,68 +1339,40 @@ class ActuatorDialog(QDialog):
             for idx, f in enumerate(members):
                 row, col = idx, 0   # 单列布局：左侧窄栏也能完整显示标签+问号+输入框
                 e = num_edit(getattr(self.cfg, f.key, 0), 92)
-                e.setObjectName("calcInput" if f.derived else "")
-                e._field_key = f.key
-                e._dirty = False
+                e.setObjectName("calcInput" if f.key in IMPORTANT_KEYS else "")
                 self.motor_edits[f.key] = e
                 cell = param_cell(f"{f.label} ({f.unit})", f"act_{f.key}", e)
-                if f.derived:
-                    auto = QPushButton("↺"); auto.setObjectName("ghost")
-                    auto.setFixedWidth(26); auto.setToolTip("恢复自动计算")
-                    auto.clicked.connect(lambda checked=False, k=f.key: self._reset_auto(k))
-                    self._auto_buttons[f.key] = auto
-                    row_widget = QWidget(); rw = QHBoxLayout(row_widget)
-                    rw.setContentsMargins(0, 0, 0, 0); rw.setSpacing(2)
-                    rw.addWidget(cell); rw.addWidget(auto)
-                    grid.addWidget(row_widget, row, col)
-                else:
-                    grid.addWidget(cell, row, col)
-                e.textChanged.connect(self._on_motor_changed)
+                grid.addWidget(cell, row, col)
             gcl.addLayout(grid)
             parent_layout.addWidget(gcard)
 
-        # 初次按公式填派生值（用现有根字段值）
-        self._recompute_derived()
-
-    def _collect_motor_ctx(self):
-        ctx = {}
-        for f in FIELDS:
-            if f.key in self.motor_edits:
-                ctx[f.key] = self.motor_edits[f.key].text()
-        return ctx
-
-    def _recompute_derived(self):
-        ctx = self._collect_motor_ctx()
-        results = recompute(ctx)
-        for key, (val, warn) in results.items():
-            e = self.motor_edits.get(key)
-            if e is None or getattr(e, "_dirty", False):
+    def _actuator_draft_config(self):
+        """按当前输入框数值生成临时配置（不改动已保存档案）。"""
+        cfg = PlatformConfig.from_dict(self.cfg.to_dict())
+        for key, w in self.g_edits.items():
+            if key in ("actuator_name", "actuator_code", "actuator_brand"):
                 continue
-            with QSignalBlocker(e):
-                e.setText("" if val is None else f"{val:.6g}")
-            btn = self._auto_buttons.get(key)
-            if btn:
-                btn.setToolTip("恢复自动计算" + (f"（{warn}）" if warn else ""))
+            try:
+                setattr(cfg, key, float(w.text() or 0))
+            except ValueError:
+                pass
+        for key, w in self.motor_edits.items():
+            try:
+                setattr(cfg, key, float(w.text() or 0))
+            except ValueError:
+                pass
+        cfg.max_force = cfg.rated_force or cfg.max_force
+        return cfg
 
-    def _on_motor_changed(self):
-        s = self.sender()
-        if isinstance(s, QLineEdit) and hasattr(s, "_field_key"):
-            s._dirty = True     # 用户手改：根字段标记来源，派生字段锁定
-        self._recompute_derived()
-
-    def _reset_auto(self, key):
-        e = self.motor_edits.get(key)
-        if e:
-            e._dirty = False
-        self._recompute_derived()
-
-    def _update_safe_labels(self):
+    def _calc_static_safe_loads(self):
+        """按单缸额定推力 + 各轴极限位姿静载计算安全静载质量。"""
         try:
-            solver = StewartKinematics(self.cfg)
-            safe = solver.safe_payloads()
-            for i, lab in enumerate(self.safe_labels):
-                lab.setText(f"{safe[i]:.1f}")
-        except Exception:
+            cfg = self._actuator_draft_config()
+            solver = StewartKinematics(cfg)
+            self.safe_status.setText(compute_static_safe_loads(
+                solver, cfg.rated_force or cfg.max_force, self.safe_labels))
+        except Exception as ex:
+            self.safe_status.setText(f"⚠ 计算失败：{ex}")
             for lab in self.safe_labels:
                 lab.setText("—")
 
@@ -1364,7 +1390,6 @@ class ActuatorDialog(QDialog):
                     self.cfg.actuator_brands = [w.text().strip()]
                 else:
                     setattr(self.cfg, key, float(w.text() or 0))
-            self.cfg.zero_reference = self.zero_combo.currentData()
             # 电机学 15 字段写入
             for f in FIELDS:
                 e = self.motor_edits.get(f.key)
@@ -1374,14 +1399,8 @@ class ActuatorDialog(QDialog):
                     setattr(self.cfg, f.key, float(e.text() or 0))
                 except ValueError:
                     setattr(self.cfg, f.key, 0.0)
-            # 派生值兜底重算（若用户手改了根字段但未触发回填）
-            ctx = self._collect_motor_ctx()
-            for key, (val, _) in recompute(ctx).items():
-                if val is not None and not self.motor_edits[key]._dirty:
-                    setattr(self.cfg, key, float(val))
-            # 别名同步：新字段为权威，旧求解器字段跟随
-            self.cfg.max_force = self.cfg.rated_force
-            self.cfg.max_speed = self.cfg.peak_speed or self.cfg.rated_speed
+            # 别名同步：新字段为权威，旧求解器字段跟随（留空时保留旧值）
+            self.cfg.max_force = self.cfg.rated_force or self.cfg.max_force
             # 整体电缸：清空逐缸覆盖值，避免冲突
             self.cfg.leg_strokes = None; self.cfg.leg_forces = None; self.cfg.leg_speeds = None
 
@@ -1389,8 +1408,7 @@ class ActuatorDialog(QDialog):
             self.mw._load_config_into_form()
             self.mw.apply_config(silent=True)
             self.mw.auto_save()
-            self._update_safe_labels()
-            self.g_status.setText("✓ 已保存并同步；安全载荷已按最新规格更新。")
+            self.g_status.setText("✓ 已保存并同步；点击右侧按钮可计算极限位姿安全静载。")
         except Exception as ex:
             self.g_status.setText(f"✗ 失败：{ex}")
             QMessageBox.warning(self, "保存失败", str(ex))
@@ -2087,7 +2105,7 @@ class MainWindow(QMainWindow):
             head = QHBoxLayout()
             hb = QVBoxLayout(); hb.setSpacing(3)
             hb.addWidget(label("电缸管理与安全载荷", "largeTitle"))
-            hb.addWidget(label("填写电缸机械/电气规格；派生项按公式自动填入（问号可看推导）", "caption"))
+            hb.addWidget(label("填写电缸机械/电气规格；单缸额定推力用于计算各动作极限位姿静载", "caption"))
             head.addLayout(hb); head.addStretch()
             lay.addLayout(head)
 
@@ -2106,31 +2124,39 @@ class MainWindow(QMainWindow):
             # 右：安全载荷
             right = QVBoxLayout(); right.setSpacing(12)
             out, ol = card("六轴各动作安全载荷", tint="output")
-            ol.addWidget(label("额定推力约束下，各动作方向可安全承载的负载质量（kg）", "caption", wrap=True))
+            ol.addWidget(label("单缸额定推力约束下，各动作至极限位姿时可安全承载的静载质量（kg）",
+                               "caption", wrap=True))
             load_grid = QGridLayout(); load_grid.setSpacing(9)
             self.safe_labels = []
             for idx, (nm, hk) in enumerate([
                 ("X 纵荡", "out_x"), ("Y 横荡", "out_y"), ("Z 升沉", "out_z"),
                 ("Roll 横滚", "out_roll"), ("Pitch 俯仰", "out_pitch"), ("Yaw 偏航", "out_yaw")]):
-                mc, mv = metric_card(nm, hk, "kg", note="安全载荷 kg")
+                mc, mv = metric_card(nm, hk, "kg", note="安全静载 kg")
                 load_grid.addWidget(mc, idx // 2, idx % 2)
                 self.safe_labels.append(mv)
             ol.addLayout(load_grid)
-            ol.addWidget(label("说明：按虚功原理 F=pinv(Jᵀ)·w，取最先达到额定推力的缸为上限。",
+            b_safe = QPushButton("计算各动作最大静载  →"); b_safe.setObjectName("primary")
+            b_safe.clicked.connect(self._calc_static_safe_loads)
+            ol.addWidget(b_safe)
+            self.safe_status = label("点击上方按钮，按单缸额定推力与极限位姿静载计算。",
+                                     "caption", wrap=True)
+            ol.addWidget(self.safe_status)
+            ol.addWidget(label("说明：各轴取可达极限位姿，施加竖直静重力 m·g（转动轴按平台边缘负载折算倾覆力矩），"
+                               "由虚功 F=pinv(Jᵀ)·w 求各缸静力，取最先达到额定推力的缸为上限。",
                                "caption", wrap=True))
             right.addWidget(out); right.addStretch()
             body.addLayout(right, stretch=6)
             lay.addLayout(body)
 
         page, _, _ = scroll_page(build)
-        self._update_safe_labels()
+        for lab in self.safe_labels:
+            lab.setText("—")
         return page
 
     def _build_actuator_fields_inline(self, parent_layout):
-        """左栏唯一卡片：22 项按物理量相近混排；派生↺/问号/锁定全保留。"""
-        self.g_edits = {}          # 整机 7 项（不含 max_force/max_speed 镜像）
+        """左栏唯一卡片：22 项按物理量相近混排；全部手动输入，问号保留。"""
+        self.g_edits = {}          # 整机 7 项（不含 max_force 镜像）
         self.motor_edits = {}      # 电机 15 项（权威）
-        self._auto_buttons = {}
         acard, acl = card("电缸规格参数（按物理量相近排列）", tint="input")
         grid = QGridLayout(); grid.setHorizontalSpacing(12); grid.setVerticalSpacing(5)
 
@@ -2162,47 +2188,49 @@ class MainWindow(QMainWindow):
             elif key == "rated_speed":
                 cell.layout().insertWidget(2, make_hint_button("act_speed"))
 
-            if derived:
+            if key in IMPORTANT_KEYS:
                 e.setObjectName("calcInput")
-                e._field_key = key; e._dirty = False
-                auto = QPushButton("↺"); auto.setObjectName("ghost")
-                auto.setFixedWidth(26); auto.setToolTip("恢复自动计算")
-                auto.clicked.connect(lambda checked=False, k=key: self._reset_auto(k))
-                self._auto_buttons[key] = auto
-                w = QWidget(); rw = QHBoxLayout(w)
-                rw.setContentsMargins(0, 0, 0, 0); rw.setSpacing(2)
-                rw.addWidget(cell); rw.addWidget(auto)
-                grid.addWidget(w, row, 0)
-            else:
-                grid.addWidget(cell, row, 0)
+            grid.addWidget(cell, row, 0)
 
             (self.motor_edits if key in FIELDS_BY_KEY else self.g_edits)[key] = e
-            if key in FIELDS_BY_KEY:
-                e.textChanged.connect(self._on_motor_changed)
 
         acl.addLayout(grid)
-        # 零位定义 / 应用按钮 / 状态：保留原逻辑
-        zr = QHBoxLayout(); zr.addWidget(label("零位定义"))
-        zr.addWidget(make_hint_button("act_zero_ref"))
-        self.zero_combo = QComboBox()
-        self.zero_combo.addItem("零位 = 行程最低位", "lowest")
-        self.zero_combo.addItem("零位 = 行程中间位", "middle")
-        self.zero_combo.setCurrentIndex(0 if self.config.zero_reference == "lowest" else 1)
-        zr.addWidget(self.zero_combo); zr.addStretch(); acl.addLayout(zr)
+        acl.addWidget(label("淡色高亮项 = 参与限位/解算/校核/静载的关键参数；其余为铭牌记录项。"
+                            "所有规格项均为手动输入，不自动回填。",
+                            "caption", wrap=True))
         b_apply = QPushButton("应用电缸参数  →"); b_apply.setObjectName("primary")
         b_apply.clicked.connect(self._save_actuator_page); acl.addWidget(b_apply)
         self.act_status = label("修改规格后点上方按钮应用。", "caption", wrap=True)
         acl.addWidget(self.act_status)
         parent_layout.addWidget(acard)
-        self._recompute_derived()
 
-    def _update_safe_labels(self):
+    def _actuator_draft_config(self):
+        """按当前输入框数值生成临时配置（不改动已保存档案）。"""
+        cfg = PlatformConfig.from_dict(self.config.to_dict())
+        for key, w in self.g_edits.items():
+            if key in ("actuator_name", "actuator_code", "actuator_brand"):
+                continue
+            try:
+                setattr(cfg, key, float(w.text() or 0))
+            except ValueError:
+                pass
+        for key, w in self.motor_edits.items():
+            try:
+                setattr(cfg, key, float(w.text() or 0))
+            except ValueError:
+                pass
+        cfg.max_force = cfg.rated_force or cfg.max_force
+        return cfg
+
+    def _calc_static_safe_loads(self):
+        """按单缸额定推力 + 各轴极限位姿静载计算安全静载质量。"""
         try:
-            solver = StewartKinematics(self.config)
-            safe = solver.safe_payloads()
-            for i, lab in enumerate(self.safe_labels):
-                lab.setText(f"{safe[i]:.1f}")
-        except Exception:
+            cfg = self._actuator_draft_config()
+            solver = StewartKinematics(cfg)
+            self.safe_status.setText(compute_static_safe_loads(
+                solver, cfg.rated_force or cfg.max_force, self.safe_labels))
+        except Exception as ex:
+            self.safe_status.setText(f"⚠ 计算失败：{ex}")
             for lab in self.safe_labels:
                 lab.setText("—")
 
@@ -2212,35 +2240,9 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             return 0.0
 
-    def _collect_motor_ctx(self):
-        return {f.key: self.motor_edits[f.key].text() for f in FIELDS if f.key in self.motor_edits}
-
-    def _recompute_derived(self):
-        results = recompute(self._collect_motor_ctx())
-        for key, (val, warn) in results.items():
-            e = self.motor_edits.get(key)
-            if e is None or getattr(e, "_dirty", False):
-                continue
-            with QSignalBlocker(e):
-                e.setText("" if val is None else f"{val:.6g}")
-            btn = self._auto_buttons.get(key)
-            if btn:
-                btn.setToolTip("恢复自动计算" + (f"（{warn}）" if warn else ""))
-
-    def _on_motor_changed(self):
-        s = self.sender()
-        if isinstance(s, QLineEdit) and hasattr(s, "_field_key"):
-            s._dirty = True
-        self._recompute_derived()
-
-    def _reset_auto(self, key):
-        e = self.motor_edits.get(key)
-        if e:
-            e._dirty = False
-        self._recompute_derived()
-
     def _save_actuator_page(self):
         try:
+            old_stroke = float(getattr(self.config, "stroke", 0) or 0)
             for key, w in self.g_edits.items():
                 if key == "actuator_name":
                     self.config.actuator_names = [w.text().strip()]
@@ -2250,7 +2252,6 @@ class MainWindow(QMainWindow):
                     self.config.actuator_brands = [w.text().strip()]
                 else:
                     setattr(self.config, key, float(w.text() or 0))
-            self.config.zero_reference = self.zero_combo.currentData()
             for f in FIELDS:
                 e = self.motor_edits.get(f.key)
                 if e:
@@ -2258,18 +2259,20 @@ class MainWindow(QMainWindow):
                         setattr(self.config, f.key, float(e.text() or 0))
                     except ValueError:
                         setattr(self.config, f.key, 0.0)
-            ctx = self._collect_motor_ctx()
-            for key, (val, _) in recompute(ctx).items():
-                if val is not None and not self.motor_edits[key]._dirty:
-                    setattr(self.config, key, float(val))
-            self.config.max_force = self.config.rated_force
-            self.config.max_speed = self.config.peak_speed or self.config.rated_speed
+            self.config.max_force = self.config.rated_force or self.config.max_force
             self.config.leg_strokes = None; self.config.leg_forces = None; self.config.leg_speeds = None
+            # 行程变化时洗掉旧中点参数，按新行程重建 Lmid = Lmin + 行程/2
+            new_stroke = float(self.config.stroke or 0)
+            if (abs(new_stroke - old_stroke) > 1e-6 and new_stroke > 0
+                    and self.config.mid_input_mode == "length"
+                    and self.config.unpowered_joint_lengths is not None):
+                self.config.mid_length = float(np.mean(self.config.unpowered_lengths())) + new_stroke / 2.0
+                self.config.mid_height = 0.0
+                self.config.resolve_mid()
             self._load_config_into_form()
             self.apply_config(silent=True)
             self.auto_save()
-            self._update_safe_labels()
-            self.act_status.setText("✓ 已应用并同步。")
+            self.act_status.setText("✓ 已应用并同步；点击右侧按钮可计算极限位姿安全静载。")
             self.apply_theme(self.app_ref.theme_mgr.theme)
         except Exception as ex:
             self.act_status.setText(f"✗ 失败：{ex}")
@@ -2319,9 +2322,9 @@ class MainWindow(QMainWindow):
                 ("上平台成对夹角 φp", "platform_pair_angle", "platform_pair_angle"),
                 ("下平台相位角 βb", "base_phase", "base_phase"),
                 ("上平台相位角 βp", "platform_phase", "platform_phase"),
-                ("下铰点 Z 偏移", "base_joint_z", "base_joint_z"),
-                ("上铰点 Z 偏移", "platform_joint_z", "platform_joint_z"),
-                ("零位上平台高度 H0", "home_height", "home_height"),
+                ("下平面偏移量（含板厚与向中间偏移）", "lower_plane_offset", "lower_plane_offset"),
+                ("上平面偏移量（含板厚与向中间偏移）", "upper_plane_offset", "upper_plane_offset"),
+                ("初始高度 H0（未启动，底面→顶面）", "home_height", "home_height"),
             ]
             grid = QGridLayout(); grid.setHorizontalSpacing(14); grid.setVerticalSpacing(12)
             for idx, (text, key, hint_key) in enumerate(fields):
@@ -2375,26 +2378,39 @@ class MainWindow(QMainWindow):
 
             # 标定与限位
             c4, l4 = card("作动器标定与限位（可选）", tint="param")
-            r1 = QHBoxLayout(); r1.addWidget(label("零位实测缸长 L0_1~L0_6"))
-            r1.addWidget(make_hint_button("zero_lengths"))
+            r1 = QHBoxLayout(); r1.addWidget(label("电缸未通电铰点长度 Lmin_1~Lmin_6"))
+            r1.addWidget(make_hint_button("unpowered_joint_lengths"))
             self.zero_edits = [num_edit(0, 82) for _ in range(6)]
             for e in self.zero_edits: r1.addWidget(e)
             r1.addStretch(); l4.addLayout(r1)
-            r2 = QHBoxLayout(); r2.addWidget(label("行程下限 ΔL："))
+            r2 = QHBoxLayout(); r2.addWidget(label("最低位余量："))
             self.min_edit = num_edit(0, 82); self.min_edit.setObjectName("calcInput"); r2.addWidget(self.min_edit)
-            r2.addWidget(label("行程上限 ΔL：")); self.max_edit = num_edit(0, 82); self.max_edit.setObjectName("calcInput")
+            r2.addWidget(label("最高位余量：")); self.max_edit = num_edit(0, 82); self.max_edit.setObjectName("calcInput")
             r2.addWidget(self.max_edit); r2.addWidget(make_hint_button("stroke"))
             r2.addStretch(); l4.addLayout(r2)
+            l4.addWidget(label("可用行程 = 电缸有效行程 − 最低位余量 − 最高位余量；"
+                               "电缸未通电铰点长度为未通电时实测的 6 根缸上下铰点中心距。", "caption", wrap=True))
 
-            # 零位定义：决定行程如何在零位两侧分配
+            # 中点参数：支持「中点缸长」与「平台中位高度」两种输入方式，几何互推互验
             r3 = QHBoxLayout()
-            r3.addWidget(label("零位定义："))
+            r3.addWidget(label("中点输入方式："))
             r3.addWidget(make_hint_button("act_zero_ref"))
-            self.zero_ref_combo = QComboBox()
-            self.zero_ref_combo.addItem("零位 = 行程最低位", "lowest")
-            self.zero_ref_combo.addItem("零位 = 行程中间位", "middle")
-            r3.addWidget(self.zero_ref_combo); r3.addStretch()
+            self.mid_mode_combo = QComboBox()
+            self.mid_mode_combo.addItem("中点缸长", "length")
+            self.mid_mode_combo.addItem("平台中位高度（底面→顶面）", "height")
+            r3.addWidget(self.mid_mode_combo); r3.addStretch()
             l4.addLayout(r3)
+
+            r4 = QHBoxLayout()
+            r4.addWidget(label("中点缸长 Lmid："))
+            self.mid_len_edit = num_edit(0, 92); self.mid_len_edit.setObjectName("calcInput")
+            r4.addWidget(self.mid_len_edit)
+            r4.addWidget(label("平台中位高度 Hmid："))
+            self.mid_height_edit = num_edit(0, 92); self.mid_height_edit.setObjectName("calcInput")
+            r4.addWidget(self.mid_height_edit); r4.addStretch()
+            l4.addLayout(r4)
+            self.mid_sync_hint = label("两个输入框均可直接编辑，输入任一项另一项按几何关系自动同步。", "caption", wrap=True)
+            l4.addWidget(self.mid_sync_hint)
 
             # 应用参数后自动输出各动作最大值（卡片网格，排版同正解结果页）
             ah = QHBoxLayout()
@@ -2444,10 +2460,24 @@ class MainWindow(QMainWindow):
             self.param_status.setWordWrap(True); lay.addWidget(self.param_status)
             lay.addStretch()
 
-            # 行程/摆角改动时实时刷新各动作最大值（无需点应用）
+            # 余量/行程/摆角/零位/中点改动时实时刷新各动作最大值（无需点应用）
             for wdg in (self.min_edit, self.max_edit,
                         self.base_limit_edit, self.platform_limit_edit):
                 wdg.textChanged.connect(self._preview_action_limits)
+            for e in self.zero_edits:
+                e.textChanged.connect(self._preview_action_limits)
+            for e in self.param_edits.values():
+                e.textChanged.connect(self._preview_action_limits)
+            # 中点参数双向联动
+            self.mid_mode_combo.currentIndexChanged.connect(self._on_mid_mode_changed)
+            self.mid_len_edit.textChanged.connect(
+                lambda: self._sync_mid_fields("length"))
+            self.mid_height_edit.textChanged.connect(
+                lambda: self._sync_mid_fields("height"))
+            # 电缸管理页的有效行程也联动（该页先于本页构建）
+            stroke_edit = getattr(self, "g_edits", {}).get("stroke")
+            if stroke_edit is not None:
+                stroke_edit.textChanged.connect(self._on_stroke_changed)
 
         return scroll_page(build)[0]
 
@@ -2492,23 +2522,152 @@ class MainWindow(QMainWindow):
         except Exception as ex:
             self.svd_status.setText(f"力椭球计算失败：{ex}")
 
-    def _preview_action_limits(self):
-        """用当前输入框的行程/摆角值实时预览各动作最大值，不改主配置。"""
+    _BASE_GEOM_KEYS = (
+        "base_radius", "platform_radius", "base_pair_angle", "platform_pair_angle",
+        "base_phase", "platform_phase", "lower_plane_offset", "upper_plane_offset",
+        "home_height",
+    )
+
+    def _wash_legacy_params(self, cfg, old_cfg, zraw) -> bool:
+        """应用新数据时洗掉旧档案残留的标定与中点参数，返回是否发生清洗。
+
+        判定：几何、初始高度 H0、未通电铰点长度 Lmin 或有效行程发生变化时，
+        旧 length_offset 与旧中点值全部失效，按新填入数据重建：
+          ① length_offset = L_geo(H0) − mean(Lmin)（不再从旧配置继承）；
+          ② 中点缸长模式：Lmid = mean(Lmin) + 行程/2，再由纯几何反推 Hmid；
+             中位高度模式仍以用户新填的 Hmid 为准。
+        另同步额定推力与 max_force，避免旧档案两者不一致。
+        """
+        changed = any(abs(float(getattr(cfg, k, 0)) -
+                          float(getattr(old_cfg, k, 0))) > 1e-6
+                      for k in self._BASE_GEOM_KEYS)
+        changed = changed or abs(float(getattr(cfg, "stroke", 0)) -
+                                 float(getattr(old_cfg, "stroke", 0))) > 1e-6
+        new_low = (np.asarray(zraw, float)
+                   if zraw is not None and any(abs(v) > 1e-9 for v in zraw) else None)
+        old_low = getattr(old_cfg, "unpowered_joint_lengths", None)
+        if new_low is not None and old_low is not None:
+            changed = changed or not np.allclose(new_low, old_low, atol=1e-6)
+        elif (new_low is None) != (old_low is None):
+            changed = True
+        # 档案内残留的旧中点值与新行程/新 Lmin 冲突（|Lmid − (Lmin+行程/2)| > 1mm）
+        # 也要触发清洗，保证「打开旧档案 → 点应用参数」即洗掉旧残留
+        inconsistent = False
+        if (new_low is not None and not cfg.use_direct_points and cfg.stroke > 0
+                and cfg.mid_input_mode == "length"):
+            ideal_mid = float(np.mean(new_low)) + cfg.stroke / 2.0
+            inconsistent = abs(float(cfg.mid_length) - ideal_mid) > 1.0
+        if (changed or inconsistent) and new_low is not None and not cfg.use_direct_points:
+            cfg.unpowered_joint_lengths = new_low
+            cfg.length_offset = cfg.derive_length_offset()
+            if cfg.mid_input_mode == "length" and cfg.stroke > 0:
+                cfg.mid_length = float(np.mean(new_low)) + cfg.stroke / 2.0
+                cfg.mid_height = 0.0
+        if cfg.rated_force <= 0 and cfg.max_force > 0:
+            cfg.rated_force = cfg.max_force
+        cfg.max_force = cfg.rated_force or cfg.max_force
+        cfg.resolve_mid()
+        return changed or inconsistent
+
+    def _mid_draft_cfg(self, mode=None):
+        """从当前表单构造临时配置，按指定（或下拉框选中的）中点输入方式同步另一项。"""
+        import copy
+        cfg = copy.deepcopy(self.config)
+        for key, e in self.param_edits.items():
+            if hasattr(cfg, key):
+                setattr(cfg, key, float(e.text() or 0))
+        cfg.pair_centers = tuple(parse_series(self.centers_edit.text(), 3))
+        cfg.min_length = float(self.min_edit.text() or 0)
+        cfg.max_length = float(self.max_edit.text() or 0)
+        cfg.base_joint_limit = float(self.base_limit_edit.text() or 0)
+        cfg.platform_joint_limit = float(self.platform_limit_edit.text() or 0)
+        zraw = [float(e.text() or 0) for e in self.zero_edits]
+        cfg.unpowered_joint_lengths = (np.asarray(zraw, float)
+                            if any(abs(v) > 1e-9 for v in zraw) else None)
+        stroke_edit = getattr(self, "g_edits", {}).get("stroke")
+        if stroke_edit is not None:
+            cfg.stroke = float(stroke_edit.text() or 0)
+        cfg.mid_input_mode = mode or self.mid_mode_combo.currentData() or "length"
+        if cfg.mid_input_mode == "height":
+            cfg.mid_height = float(self.mid_height_edit.text() or 0)
+            cfg.mid_length = 0.0
+        else:
+            cfg.mid_length = float(self.mid_len_edit.text() or 0)
+            cfg.mid_height = 0.0
+        self._wash_legacy_params(cfg, self.config, zraw)
+        return cfg
+
+    def _update_mid_mode_ui(self):
+        """两项中点参数均允许直接编辑；下拉框仅标识最近一次编辑方向。"""
+        self.mid_len_edit.setReadOnly(False)
+        self.mid_height_edit.setReadOnly(False)
+
+    def _on_mid_mode_changed(self):
+        self._update_mid_mode_ui()
+        self._sync_mid_fields(self.mid_mode_combo.currentData())
+
+    def _on_stroke_changed(self):
+        self._sync_mid_fields(self.mid_mode_combo.currentData())
+
+    def _sync_mid_fields(self, source: str):
+        """中点缸长与平台中位高度按几何关系互推；输入一种另一种自动同步。"""
+        if not hasattr(self, "mid_len_edit") or getattr(self, "_mid_syncing", False):
+            return
+        self._mid_syncing = True
+        try:
+            cfg = self._mid_draft_cfg(source)
+            # 仅同步另一项，避免打断用户正在编辑的输入框光标
+            if source == "length":
+                self.mid_height_edit.setText(f"{cfg.mid_height:.4f}")
+            else:
+                self.mid_len_edit.setText(f"{cfg.mid_length:.4f}")
+            idx = 0 if source == "length" else 1
+            if self.mid_mode_combo.currentIndex() != idx:
+                self.mid_mode_combo.blockSignals(True)
+                self.mid_mode_combo.setCurrentIndex(idx)
+                self.mid_mode_combo.blockSignals(False)
+            self._update_mid_mode_ui()
+            # 中点缸长 Lmid 与平台中位高度 Hmid 由纯几何互推，不引用 Lmin / 标定偏置；
+            # Lmin（电缸未通电铰点长度）仅用于给出理论中点参考值 Lmin + 行程/2
+            low = cfg.unpowered_lengths()
+            dL = cfg.mid_length - float(np.mean(low))
+            dH = cfg.mid_height - cfg.home_height
+            vert = cfg.mid_height - cfg.lower_plane_offset - cfg.upper_plane_offset
+            if cfg.unpowered_joint_lengths is None:
+                msg = (f"无实测未通电铰点长度 Lmin：以初始高度 H0 为中位高度 · "
+                       f"缸垂直分量 {vert:.2f}mm + 上下平面偏移 "
+                       f"{cfg.lower_plane_offset:.2f}+{cfg.upper_plane_offset:.2f}mm = {cfg.mid_height:.2f}mm")
+            else:
+                msg = (f"几何互验：缸垂直分量 {vert:.2f}mm + 上下平面偏移 "
+                       f"{cfg.lower_plane_offset:.2f}+{cfg.upper_plane_offset:.2f}mm = {cfg.mid_height:.2f}mm；"
+                       f"ΔH={dH:.2f}mm，Lmid − Lmin = {dL:.2f}mm")
+                if cfg.stroke > 0:
+                    ideal = float(np.mean(low)) + cfg.stroke / 2.0
+                    diff = cfg.mid_length - ideal
+                    msg += f"；理论中点缸长 Lmin+行程/2={ideal:.2f}mm（偏差 {diff:+.2f}mm）"
+                    if abs(diff) > 1.0:
+                        msg += " ⚠ 与电缸行程偏差较大，请核对中点缸长与未通电铰点长度"
+            self.mid_sync_hint.setText(msg)
+            self._preview_action_limits(cfg)
+        except Exception as ex:
+            self.mid_sync_hint.setText(f"⚠ 中点参数几何冲突：{ex}")
+        finally:
+            self._mid_syncing = False
+
+    def _preview_action_limits(self, cfg=None):
+        """实时预览各动作最大值，不改主配置。"""
         if not hasattr(self, "action_labels") or not hasattr(self, "config"):
             return
         try:
-            import copy
-            cfg = copy.deepcopy(self.config)
-            cfg.min_length = float(self.min_edit.text() or 0)
-            cfg.max_length = float(self.max_edit.text() or 0)
-            cfg.base_joint_limit = float(self.base_limit_edit.text() or 0)
-            cfg.platform_joint_limit = float(self.platform_limit_edit.text() or 0)
+            if cfg is None:
+                cfg = self._mid_draft_cfg()
             acts = StewartKinematics(cfg).workspace_limits()
-            names = [("X 纵荡", "mm"), ("Y 横荡", "mm"), ("Z 升沉", "mm"),
-                     ("Roll 横滚", "°"), ("Pitch 俯仰", "°"), ("Yaw 偏航", "°")]
-            for i, (_, unit) in enumerate(names):
-                mx = max(abs(acts[i, 0]), abs(acts[i, 1]))
-                self.action_labels[i].setText(f"±{mx:.2f} {unit}")
+            self._set_action_labels(acts)
+            lim = cfg.actuator_limits()
+            self.ref_len_hint.setText(
+                f"电缸未通电铰点长度 Lmin = {', '.join(f'{x:.2f}' for x in cfg.unpowered_lengths())} mm · "
+                f"中点缸长 = {cfg.mid_length:.2f} mm · 中位高度 = {cfg.mid_height:.2f} mm · "
+                f"生效行程 S={lim[0,1]-lim[0,0]:.1f}mm · 铰点距离范围 [{lim[0,0]:.1f}, {lim[0,1]:.1f}]mm")
         except Exception:
             pass
 
@@ -2580,9 +2739,9 @@ class MainWindow(QMainWindow):
             alt.base_pair_angle = pb; alt.platform_pair_angle = pp
             alt.base_phase = float(ang_b[0] - pb / 2.0) % 360
             alt.platform_phase = float(ang_p[0] - pp / 2.0) % 360
-            alt.home_height = float(origin[2])
-            alt.base_joint_z = float(base[0, 2])
-            alt.platform_joint_z = float(plat[0, 2])
+            alt.lower_plane_offset = float(base[0, 2])
+            alt.upper_plane_offset = float(plat[0, 2])
+            alt.home_height = alt.center_z_to_total_height(float(origin[2]))
         except Exception:
             pass
         return alt
@@ -2611,10 +2770,19 @@ class MainWindow(QMainWindow):
         self.min_edit.setText(str(c.min_length)); self.max_edit.setText(str(c.max_length))
         self.base_limit_edit.setText(str(c.base_joint_limit))
         self.platform_limit_edit.setText(str(c.platform_joint_limit))
-        self.zero_ref_combo.setCurrentIndex(0 if c.zero_reference == "lowest" else 1)
-        z = c.zero_lengths
+        z = c.unpowered_joint_lengths
         for e, v in zip(self.zero_edits, z if z is not None else [0] * 6):
             e.setText(str(v))
+        # 中点参数：按档案记录的权威输入方式回填，自动同步另一项
+        self._mid_syncing = True
+        try:
+            idx = 1 if c.mid_input_mode == "height" else 0
+            self.mid_mode_combo.setCurrentIndex(idx)
+            self.mid_len_edit.setText(f"{c.mid_length:.4f}")
+            self.mid_height_edit.setText(f"{c.mid_height:.4f}")
+            self._update_mid_mode_ui()
+        finally:
+            self._mid_syncing = False
         # 缓存另一种建模方式的等效配置（屏蔽信号避免触发切换处理）
         try:
             self._alt_cfg = self._build_alternate_cfg(c)
@@ -2633,6 +2801,7 @@ class MainWindow(QMainWindow):
             if c.home_translation is not None:
                 self.home_t_edit.setText(", ".join(str(x) for x in c.home_translation))
         self._sync_mode_visibility()
+        self._sync_mid_fields(c.mid_input_mode)
 
     def apply_config(self, silent=False):
         try:
@@ -2662,15 +2831,16 @@ class MainWindow(QMainWindow):
                     structure=getattr(self.config, "structure", "SPU"))
             zraw = [float(e.text()) for e in self.zero_edits]
             if any(abs(v) > 1e-9 for v in zraw):
-                cfg.zero_lengths = np.asarray(zraw, float)
+                cfg.unpowered_joint_lengths = np.asarray(zraw, float)
             cfg.min_length = float(self.min_edit.text())
             cfg.max_length = float(self.max_edit.text())
             cfg.base_joint_limit = float(self.base_limit_edit.text())
             cfg.platform_joint_limit = float(self.platform_limit_edit.text())
+            cfg.length_offset = float(getattr(self.config, "length_offset", 0.0))
             # 电缸规格/身份字段统一来自『电缸管理』窗口：从旧配置保留
             for key in ("actuator_names", "actuator_codes", "actuator_brands",
                         "leg_strokes", "leg_forces", "leg_speeds",
-                        "stroke", "max_speed", "max_force", "actuator_bore",
+                        "stroke", "max_force", "actuator_bore",
                         "payload_mass", "platform_mass", "gravity",
                         "max_translation", "max_tilt",
                         "rated_force", "peak_force", "rated_speed", "peak_speed",
@@ -2678,20 +2848,40 @@ class MainWindow(QMainWindow):
                         "rated_torque", "rated_current", "peak_current", "rated_rpm",
                         "max_rpm", "torque_constant", "back_emf_constant", "debug_mode"):
                 setattr(cfg, key, getattr(self.config, key, 0))
-            cfg.zero_reference = self.zero_ref_combo.currentData()
+            cfg.mid_input_mode = self.mid_mode_combo.currentData()
+            if cfg.mid_input_mode == "height":
+                cfg.mid_height = float(self.mid_height_edit.text() or 0)
+                cfg.mid_length = 0.0
+            else:
+                cfg.mid_length = float(self.mid_len_edit.text() or 0)
+                cfg.mid_height = 0.0
+            washed = self._wash_legacy_params(cfg, self.config, zraw)
 
-            # 行程关联校验：行程 S = 上限−下限，不能超过电缸物理行程 stroke
-            S = cfg.max_length - cfg.min_length
+            # 行程关联校验：余量模式 S=有效行程−两端余量；窗口模式 S=上限−下限
             stroke = getattr(cfg, "stroke", 0) or 0
+            S = cfg.usable_stroke()
             stroke_warn = ""
-            if S <= 0 and stroke <= 0:
-                stroke_warn = "⚠ 行程未配置：电缸行程(stroke)为必填项，且行程上限应大于下限。"
-            elif S > 0 and stroke > 0 and S > stroke + 1e-9:
-                stroke_warn = (f"⚠ 行程超限：上限−下限={S:g}mm 超过电缸物理行程 {stroke:g}mm。")
+            if cfg._limit_mode() == "margin":
+                if stroke <= 0:
+                    stroke_warn = "⚠ 行程未配置：电缸有效行程(stroke)为必填项。"
+                elif S <= 0:
+                    stroke_warn = (f"⚠ 余量过大：最低位 {cfg.min_length:g} + 最高位 "
+                                   f"{cfg.max_length:g} ≥ 有效行程 {stroke:g}mm，可用行程须大于 0。")
+            elif S <= 0:
+                stroke_warn = "⚠ 行程未配置：请设置行程上限大于下限，或填写电缸有效行程与两端余量。"
             self._stroke_warn = stroke_warn
 
             solver = StewartKinematics(cfg)
             self.config = cfg; self.solver = solver
+            if washed:
+                # 旧残留参数已清除：把重建后的中点值回填到输入框并刷新互验提示
+                self._mid_syncing = True
+                try:
+                    self.mid_len_edit.setText(f"{cfg.mid_length:.4f}")
+                    self.mid_height_edit.setText(f"{cfg.mid_height:.4f}")
+                finally:
+                    self._mid_syncing = False
+                self._sync_mid_fields(cfg.mid_input_mode)
             # 缓存另一种建模方式的等效配置，供切换查看
             self._alt_cfg = self._build_alternate_cfg(cfg)
             # 即时刷新另一种建模方式的显示结果（不切换当前编辑模式）
@@ -2710,9 +2900,13 @@ class MainWindow(QMainWindow):
                 if hasattr(self, "ws_status"):
                     self.ws_status.setText("参数已变更，旧点云已清除；请重新采样。")
             if not silent:
-                d = (f"✓ 参数已应用 · 零位缸长 "
-                     f"[{', '.join(f'{x:.2f}' for x in solver.ref_lengths)}] mm · "
+                d = (f"✓ 参数已应用 · 中点缸长 {cfg.mid_length:.2f} mm · "
+                     f"中位高度 {cfg.mid_height:.2f} mm · "
+                     f"零位铰点距离 [{', '.join(f'{x:.2f}' for x in solver.ref_lengths)}] mm · "
                      f"雅可比秩 {solver.rank()}/6")
+                if washed:
+                    d += (f"\n已按新填入数据清除旧残留：标定偏置 {cfg.length_offset:.4f} mm · "
+                          f"Lmid = Lmin + 行程/2")
                 self.param_status.setText(d + ("\n" + stroke_warn if stroke_warn else ""))
                 self._param_ok = not bool(stroke_warn)
                 warn = solver.geometry_warning()
@@ -2736,23 +2930,33 @@ class MainWindow(QMainWindow):
 
     def _refresh_ref_hint(self):
         if self.solver:
-            ref = self.solver.ref_lengths
             lim = self.config.actuator_limits()
-            zero_ref = "最低位" if self.config.zero_reference == "lowest" else "中间位"
             self.ref_len_hint.setText(
-                f"零位基准缸长 L0 = {', '.join(f'{x:.2f}' for x in ref)} mm · "
+                f"电缸未通电铰点长度 Lmin = {', '.join(f'{x:.2f}' for x in self.config.unpowered_lengths())} mm · "
+                f"中点缸长 = {self.config.mid_length:.2f} mm · 中位高度 = {self.config.mid_height:.2f} mm · "
                 f"生效行程 S={lim[0,1]-lim[0,0]:.1f}mm · "
-                f"缸长范围 [{lim[0,0]:.1f}, {lim[0,1]:.1f}]mm · 零位={zero_ref}")
+                f"铰点距离范围 [{lim[0,0]:.1f}, {lim[0,1]:.1f}]mm")
             # 自动输出各动作最大值（含行程 + 摆角约束，随参数实时变化）
             try:
                 acts = self.solver.workspace_limits()
             except Exception:
                 acts = np.zeros((6, 2))
-            names = [("X 纵荡", "mm"), ("Y 横荡", "mm"), ("Z 升沉", "mm"),
-                     ("Roll 横滚", "°"), ("Pitch 俯仰", "°"), ("Yaw 偏航", "°")]
-            for i, (name, unit) in enumerate(names):
-                mx = max(abs(acts[i, 0]), abs(acts[i, 1]))
-                self.action_labels[i].setText(f"±{mx:.2f} {unit}")
+            self._set_action_labels(acts)
+
+    def _set_action_labels(self, acts):
+        """按实际可行区间显示各动作最大值（单向受限时不用 ± 误导）。"""
+        units = ["mm", "mm", "mm", "°", "°", "°"]
+        for i, unit in enumerate(units):
+            lo, hi = float(acts[i, 0]), float(acts[i, 1])
+            if abs(lo) < 1e-3 and abs(hi) < 1e-3:
+                txt = f"0 {unit}"
+            elif abs(lo) < 1e-3:
+                txt = f"0 ~ +{hi:.2f} {unit}"
+            elif abs(hi) < 1e-3:
+                txt = f"-{abs(lo):.2f} ~ 0 {unit}"
+            else:
+                txt = f"-{abs(lo):.2f} ~ +{hi:.2f} {unit}"
+            self.action_labels[i].setText(txt)
 
     # ==================== 页面 2：姿态正解 ====================
 
@@ -2765,7 +2969,7 @@ class MainWindow(QMainWindow):
         c1, l1 = card("① 输入 6 路作动器数据", tint="input")
         mr = QHBoxLayout(); mr.addWidget(label("输入类型"))
         self.fk_input_mode = QComboBox()
-        self.fk_input_mode.addItems(["绝对缸长 L1~L6 (mm)", "相对零位位移 ΔL1~ΔL6 (mm)",
+        self.fk_input_mode.addItems(["绝对铰点距离 L1~L6 (mm)", "相对零位铰点距离偏移 ΔL1~ΔL6 (mm)",
                                      "电机圈数 N1~N6 (rev)【调试】"])
         # 三种输入模式各自独立保存数据；圈数模式仅调试模式可选
         self.fk_input_mode.model().item(2).setEnabled(False)
@@ -2963,7 +3167,7 @@ class MainWindow(QMainWindow):
         c2, l2 = card("逆解结果（6 缸目标长度）", tint="output")
         self.ik_table = QTableWidget(6, 5)
         self.ik_table.setHorizontalHeaderLabels(
-            ["作动器", "绝对长度 (mm)", "相对零位 ΔL (mm)", "电机圈数 (rev)", "所需转速 (rpm)"])
+            ["作动器", "绝对铰点距离 (mm)", "相对零位偏移 ΔL (mm)", "电机圈数 (rev)", "所需转速 (rpm)"])
         self.ik_table.setVerticalHeaderLabels([f"缸 {i+1}" for i in range(6)])
         self.ik_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.ik_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -3523,7 +3727,7 @@ class MainWindow(QMainWindow):
         <h2>电缸规格 · 限位 · 动态输出</h2>
         <div class="tip">
           • <b>电缸管理</b>：侧边栏『01 电缸管理』内置页，逐缸填名称/编码/品牌/行程/推力，
-          并可设全局规格、负载质量与零位定义；数据自动同步到全软件，参数页不再重复显示。<br>
+          并可设全局规格与负载质量（零位固定为行程中点）；数据自动同步到全软件，参数页不再重复显示。<br>
           • <b>限位</b>：缸长上下限、最大平移、最大倾角、节点摆角，超限会在结果里用橙色/红色警告，但不阻止解算。<br>
           • <b>动作范围</b>：参数页点『应用参数』后，会自动列出 X/Y/Z/Roll/Pitch/Yaw 在行程约束下的可达范围。<br>
           • <b>速度/加速度</b>：侧边栏『运动学计算』页自定义输入三帧位姿与采样间隔 dt，
@@ -3638,14 +3842,14 @@ class MainWindow(QMainWindow):
         for e, v in zip(self.fk_edits, self.fk_input_cache[idx]):
             e.setText(f"{v:.6f}")
         hints = {
-            0: "绝对模式：直接输入 6 缸的绝对孔中心距 L",
-            1: "相对模式：输入相对零位的位移 ΔL（正值=伸出），实际缸长 = ΔL + L0",
-            2: "调试模式：输入电机圈数 N，实际缸长 = N × 导程 + 零位缸长（导程须 > 0）",
+            0: "绝对模式：直接输入 6 缸的绝对铰点距离 L = ||上铰点 − 下铰点||",
+            1: "相对模式：输入相对零位的铰点距离偏移 ΔL（正值=伸出），绝对铰点距离 = ΔL + 零位铰点距离",
+            2: "调试模式：输入电机圈数 N，绝对铰点距离 = N × 导程 + 零位铰点距离（导程须 > 0）",
         }
         self.ref_len_hint.setText(hints.get(idx, hints[0]))
 
     def fill_home_lengths(self):
-        """填零位值：绝对模式填 L0；相对/圈数模式填 6 个 0。"""
+        """填零位值：绝对模式填 Lmid（零位铰点距离）；相对/圈数模式填 6 个 0。"""
         if self.fk_input_mode.currentIndex() in (1, 2):
             vals = [0.0] * 6
         else:
@@ -4257,14 +4461,17 @@ class MainWindow(QMainWindow):
                 "结构": cfg.structure,
                 "上铰点摆角限_deg": cfg.platform_joint_limit,
                 "下铰点摆角限_deg": cfg.base_joint_limit,
-                "零位定义": "中间位" if cfg.zero_reference == "middle" else "最低位",
-                "行程下限_mm": cfg.min_length, "行程上限_mm": cfg.max_length,
+                "初始高度_未启动_底面到顶面_mm": cfg.home_height,
+                "中点缸长_mm": cfg.mid_length, "平台中位高度_mm": cfg.mid_height,
+                "最低位余量_mm": cfg.min_length, "最高位余量_mm": cfg.max_length,
+                "电缸有效行程_mm": cfg.stroke, "可用行程_mm": cfg.usable_stroke(),
                 "额定推力_N": cfg.max_force, "重力_m_s2": cfg.gravity,
                 "负载质量_kg": cfg.payload_mass, "平台自重_kg": cfg.platform_mass,
                 "采样间隔_dt_s": float(self.fk_dt.text() or 0),
-                "零位缸长L0_mm": [float(x) for x in s.ref_lengths],
-                "输入缸长_mm": [float(x - r) for x, r in
-                             zip(res.lengths, res.residuals)],
+                "电缸未通电铰点长度_mm": [float(x) for x in cfg.unpowered_lengths()],
+                "零位几何铰点距离_mm": [float(x) for x in s.ref_lengths],
+                "输入绝对铰点距离_mm": [float(x - r) for x, r in
+                                  zip(res.lengths, res.residuals)],
             }
             # ---- 输出数据 ----
             dynam_out = {
@@ -4293,9 +4500,12 @@ class MainWindow(QMainWindow):
                 "速度正变换": "缸速 = J · [vx,vy,vz,ωx,ωy,ωz]",
                 "速度逆变换": "[v,ω] = pinv(J) · 缸速",
                 "推力_虚功": "F_leg = pinv(Jᵀ) · w，w = [m·a_x, m·a_y, m·(g+a_z), I·α_x, I·α_y, I·α_z]",
+                "各动作极限位姿静载": "各轴取 workspace_limits 极限位姿，静载 w=[0,0,−m·g, r×(0,0,−m·g)]，"
+                                     "m_safe = 单缸额定推力 / max|F_leg|",
                 "转动惯量近似": "I = 0.5 · m · r²（上平台薄圆盘，r = 铰点圆平均半径 m）",
                 "摆角": "θ = acos(u · axis)，下铰轴 +Z、上铰轴 R·(−Z)，两端取较大值",
-                "行程绝对范围": "S = 上限−下限；零位最低位→[L0, L0+S]，中间位→[L0−S/2, L0+S/2]",
+                "行程绝对范围": "零位固定为行程中点：以中点缸长 Lmid 为中心对称 [Lmid−S/2, Lmid+S/2]；"
+                                "余量模式 S=有效行程−两端余量，窗口模式 S=上限−下限",
                 "限位判定": "L_i ∈ [下限_i, 上限_i] 且摆角 ≤ 许用摆角",
             }
             data = {
@@ -4475,9 +4685,13 @@ class MainWindow(QMainWindow):
             "负载质量_kg": cfg.get("payload_mass", 0),
             "平台自重_kg": cfg.get("platform_mass", 0),
             "重力加速度_m_s2": cfg.get("gravity", 9.80665),
-            "行程下限ΔL_mm": cfg.get("min_length", 0),
-            "行程上限ΔL_mm": cfg.get("max_length", 0),
-            "零位定义": "中间位" if cfg.get("zero_reference") == "middle" else "最低位",
+            "最低位余量_mm": cfg.get("min_length", 0),
+            "最高位余量_mm": cfg.get("max_length", 0),
+            "电缸有效行程_mm": cfg.get("stroke", 0),
+            "初始高度_未启动_底面到顶面_mm": cfg.get("home_height", 0),
+            "中点缸长_mm": cfg.get("mid_length", 0),
+            "平台中位高度_mm": cfg.get("mid_height", 0),
+            "中点输入方式": "中点缸长" if cfg.get("mid_input_mode", "length") == "length" else "平台中位高度",
             "下节点许用摆角_deg": cfg.get("base_joint_limit", 0),
             "上节点许用摆角_deg": cfg.get("platform_joint_limit", 0),
             "最大平移包络_mm": cfg.get("max_translation", 0),
@@ -4491,11 +4705,11 @@ class MainWindow(QMainWindow):
                 out["电缸规格"][f"缸{i+1}_最大长度_mm"] = lims[i, 1]
         except Exception:
             pass
-        # 各动作安全载荷
+        # 各动作极限位姿安全静载
         try:
-            safe = self.solver.safe_payloads()
+            safe = self.solver.static_payloads()
             for i, nm in enumerate(["X纵荡", "Y横荡", "Z升沉", "Roll", "Pitch", "Yaw"]):
-                out["电缸规格"][f"安全载荷_{nm}_kg"] = safe[i]
+                out["电缸规格"][f"安全静载_{nm}_kg"] = safe[i]
         except Exception:
             pass
 
@@ -4512,7 +4726,7 @@ class MainWindow(QMainWindow):
                 coord[f"上铰点P{i+1}_X_mm"] = plat[i, 0]
                 coord[f"上铰点P{i+1}_Y_mm"] = plat[i, 1]
                 coord[f"上铰点P{i+1}_Z_mm"] = plat[i, 2]
-                coord[f"零位缸长L0_{i+1}_mm"] = ref[i]
+                coord[f"零位几何铰点距离_{i+1}_mm"] = ref[i]
             coord["零位上平台中心_X_mm"] = origin[0]
             coord["零位上平台中心_Y_mm"] = origin[1]
             coord["零位上平台中心_Z_mm"] = origin[2]
@@ -4526,13 +4740,15 @@ class MainWindow(QMainWindow):
 
         # ---- 4. 几何参数 ----
         geom_keys = ("base_radius", "platform_radius", "base_pair_angle", "platform_pair_angle",
-                     "base_phase", "platform_phase", "home_height", "base_joint_z",
-                     "platform_joint_z", "pair_centers", "use_direct_points")
+                     "base_phase", "platform_phase", "home_height", "lower_plane_offset",
+                     "upper_plane_offset", "pair_centers", "use_direct_points")
         cn_map = {"base_radius": "下平台铰点圆半径_mm", "platform_radius": "上平台铰点圆半径_mm",
                   "base_pair_angle": "下平台成对夹角_deg", "platform_pair_angle": "上平台成对夹角_deg",
                   "base_phase": "下平台相位角_deg", "platform_phase": "上平台相位角_deg",
-                  "home_height": "零位上平台高度_mm", "base_joint_z": "下铰点Z偏移_mm",
-                  "platform_joint_z": "上铰点Z偏移_mm", "pair_centers": "三组铰点中心方位角_deg",
+                  "home_height": "初始高度_未启动_底面到顶面_mm",
+                  "lower_plane_offset": "下平面偏移量_mm",
+                  "upper_plane_offset": "上平面偏移量_mm",
+                  "pair_centers": "三组铰点中心方位角_deg",
                   "use_direct_points": "是否直接坐标建模"}
         out["几何参数"] = {cn_map.get(k, k): cfg.get(k) for k in geom_keys if k in cfg}
 
