@@ -2,7 +2,12 @@
 """六自由度 Stewart 平台运动学核心。
 
 坐标约定：世界系原点在基座中心、Z 轴向上；上平台本地系原点在平台中心。
-零位姿态：上平台中心 (0, 0, H0)，旋转矩阵为单位阵。
+零位姿态：上平台中心 (0, 0, Z_mid)，旋转矩阵为单位阵。
+高度口径：初始高度 H0 / 平台中位高度 Hmid 均为「底面→顶面」总高；
+        总高 = 几何铰点距离的垂直分量 + 下平面偏移量 + 上平面偏移量；
+        上平台中心 Z = 总高 − 2×上平面偏移量（锚点公式不变）。
+长度口径：正解/逆解/限位/相对零位偏移/电机圈数统一使用绝对几何铰点距离
+        ||上铰点世界坐标 − 下铰点世界坐标||；电缸未通电铰点长度仅用于标定偏置与中点互推。
 姿态输出顺序：[X, Y, Z, Roll, Pitch, Yaw]，长度 mm、角度 deg。
 姿态角采用 ZYX 内旋：R = Rz(yaw) @ Ry(pitch) @ Rx(roll)。
 
@@ -123,25 +128,30 @@ class PlatformConfig:
     platform_pair_angle: float = 60.0   # 上平台同组两铰点夹角（与下平台错开，保证 6 自由度满秩）
     base_phase: float = 0.0             # 下平台铰点组整体相位
     platform_phase: float = 0.0         # 上平台铰点组整体相位（安装扭转角）
-    home_height: float = 600.0          # 零位时上平台中心距基座平面高度
-    base_joint_z: float = 0.0           # 下铰点相对基座平面高度
-    platform_joint_z: float = 0.0       # 上铰点相对上平台中心的高度
+    home_height: float = 600.0          # 初始高度：平台未启动时「底面→顶面」总高 (mm)
+    lower_plane_offset: float = 0.0     # 下平面偏移量：底面→下铰点（含下板厚与向中间偏移）(mm)
+    upper_plane_offset: float = 0.0     # 上平面偏移量：上铰点→顶面（含上板厚与向中间偏移）(mm)
     pair_centers: tuple = (0.0, 120.0, 240.0)  # 三组铰点中心方位角
 
     # ---- 直接坐标建模（任意 6-6 铰点，优先于参数化）----
     use_direct_points: bool = False
     base_points: Optional[np.ndarray] = None       # (6,3) 世界坐标
     platform_points: Optional[np.ndarray] = None   # (6,3) 上平台本地坐标
-    home_translation: Optional[np.ndarray] = None  # (3,) 零位平移
+    home_translation: Optional[np.ndarray] = None  # (3,) 零位(行程中点)平移
 
-    # ---- 标定 ----
-    zero_lengths: Optional[np.ndarray] = None      # (6,) 实测零位缸长；None 则按几何计算
-    min_length: float = 0.0                        # 作动器最短（0 表示不校验）
-    max_length: float = 0.0                        # 作动器最长（0 表示不校验）
+    # ---- 标定与中点参数 ----
+    # 零位固定为电缸行程中点。中点参数支持两种互推输入：中点缸长 / 平台中位高度。
+    unpowered_joint_lengths: Optional[np.ndarray] = None  # (6,) 电缸未通电铰点长度 Lmin；None 按几何计算
+    length_offset: float = 0.0                     # 几何铰点距 = 缸长 + 偏置；0 表示缸长即几何铰点距
+    mid_length: float = 0.0                        # 中点缸长 (mm)，0 = 按未通电铰点长度+stroke/2 推导
+    mid_height: float = 0.0                        # 平台中位高度「底面→顶面」(mm)，0 = 按几何自动反推
+    mid_input_mode: str = "length"                 # "length"=以缸长为准 / "height"=以平台中位高度为准
+    min_length: float = 0.0                        # 余量模式=最低位余量(mm)；窗口模式=ΔL 下限
+    max_length: float = 0.0                        # 余量模式=最高位余量(mm)；窗口模式=ΔL 上限
+    limit_mode: str = "auto"                       # auto/margin/window；auto 时 min==max>0 且 stroke>0 判为余量模式
 
     # ---- 电缸规格（用于限位 / 速度 / 推力计算）----
-    stroke: float = 0.0                # 有效行程 (mm)，0 表示未知
-    max_speed: float = 0.0             # 额定最大线速度 (mm/s)，0 表示不校验
+    stroke: float = 0.0                # 电缸物理总行程 (mm)，0 表示未知
     max_force: float = 0.0             # 单缸额定推力 (N)，0 表示不校验
     actuator_bore: float = 0.0         # 缸径 (mm)，仅记录
     payload_mass: float = 0.0          # 负载质量 (kg)，用于推力估算
@@ -167,8 +177,6 @@ class PlatformConfig:
     # 位姿包络限位（0 表示不校验）
     max_translation: float = 0.0       # 最大平移幅值 (mm)
     max_tilt: float = 0.0              # 最大倾角 (°，roll/pitch 合成)
-    # 零位定义：lowest = 零位在行程最低位；middle = 零位在行程中间
-    zero_reference: str = "lowest"
     # 每根缸的身份信息（6 项）：名称 / 编码 / 品牌
     actuator_names: Optional[list] = None
     actuator_codes: Optional[list] = None
@@ -195,12 +203,15 @@ class PlatformConfig:
             self.base_points = _as_points(self.base_points, "下平台铰点")
             self.platform_points = _as_points(self.platform_points, "上平台铰点")
             t = np.asarray(self.home_translation if self.home_translation is not None
-                           else [0.0, 0.0, self.home_height], dtype=float).reshape(-1)
+                           else [0.0, 0.0, self.mid_height or self.home_height], dtype=float).reshape(-1)
             if t.size != 3 or not np.all(np.isfinite(t)):
                 raise ValueError("零位平移必须是 3 个有效数值")
             self.home_translation = t
-        if self.zero_lengths is not None:
-            self.zero_lengths = _as_six(self.zero_lengths, "零位缸长")
+        if self.unpowered_joint_lengths is not None:
+            self.unpowered_joint_lengths = _as_six(self.unpowered_joint_lengths, "电缸未通电铰点长度")
+        if self.mid_input_mode not in ("length", "height"):
+            self.mid_input_mode = "length"
+        self.resolve_mid()
 
     # ---- 铰点与零位 ----
 
@@ -219,69 +230,200 @@ class PlatformConfig:
                 ang_p = (c + sign * self.platform_pair_angle / 2.0 + self.platform_phase) * DEG2RAD
                 b.append([self.base_radius * np.cos(ang_b),
                           self.base_radius * np.sin(ang_b),
-                          self.base_joint_z])
+                          self.lower_plane_offset])
                 p.append([self.platform_radius * np.cos(ang_p),
                           self.platform_radius * np.sin(ang_p),
-                          self.platform_joint_z])
+                          self.upper_plane_offset])
         return np.asarray(b), np.asarray(p)
 
+    # ---- 高度口径：底面→顶面总高 ↔ 上平台中心 Z ↔ 铰点距离 ----
+    # 下铰点世界 Z = lower_plane_offset；上铰点世界 Z = center_z + upper_plane_offset
+    # 缸垂直分量 = 上铰点Z − 下铰点Z
+    # 平台总高 H_total = 缸垂直分量 + lower_plane_offset + upper_plane_offset
+    #                = center_z + 2·upper_plane_offset
+
+    def total_height_to_center_z(self, total_height: float) -> float:
+        """由「底面→顶面」总高反算上平台中心世界 Z。"""
+        return float(total_height) - 2.0 * self.upper_plane_offset
+
+    def center_z_to_total_height(self, center_z: float) -> float:
+        """由上平台中心世界 Z 正推「底面→顶面」总高。"""
+        return float(center_z) + 2.0 * self.upper_plane_offset
+
+    def _geo_at(self, origin: np.ndarray) -> np.ndarray:
+        """给定上平台中心世界坐标，返回 6 根几何铰点距离 (mm)。"""
+        b, p = self.anchors()
+        return np.linalg.norm(np.asarray(origin, dtype=float).reshape(3) + p - b, axis=1)
+
+    def geo_lengths_at(self, center_z: float) -> np.ndarray:
+        """纯 Z 平移到上平台中心 Z = center_z 时的 6 根几何铰点距离 (mm)。"""
+        if self.use_direct_points:
+            return self._geo_at(self.home_translation)
+        return self._geo_at([0.0, 0.0, float(center_z)])
+
+    def center_z_from_geo_lengths(self, lengths: np.ndarray) -> float:
+        """由 6 根几何铰点距离闭式反推上平台中心 Z (mm)，6 缸取均值。
+
+        ||[0,0,H] + p_i − b_i|| = L_i
+        => (H + v_iz)² = L_i² − v_ix² − v_iy²,  v_i = p_i − b_i
+        => H = −v_iz + sqrt(L_i² − v_ix² − v_iy²)
+        """
+        if self.use_direct_points:
+            raise ValueError("直接坐标模式不支持由铰点距离反推平台高度")
+        b, p = self.anchors()
+        v = p - b
+        target = np.asarray(lengths, dtype=float).reshape(-1)
+        if target.size != 6:
+            raise ValueError("几何铰点距离需 6 个数值")
+        radicand = target ** 2 - v[:, 0] ** 2 - v[:, 1] ** 2
+        if np.any(radicand <= 0):
+            raise ValueError("由铰点距离反推平台高度失败：小于铰点水平投影，几何不可达")
+        return float(np.mean(-v[:, 2] + np.sqrt(radicand)))
+
+    def unpowered_lengths(self) -> np.ndarray:
+        """电缸未通电铰点长度 (6,)；无实测时取初始高度处的几何铰点距离。"""
+        if self.unpowered_joint_lengths is not None:
+            return self.unpowered_joint_lengths.copy()
+        return self.geo_lengths_at(self.total_height_to_center_z(self.home_height))
+
+    def derive_length_offset(self) -> float:
+        """由当前几何、H0 与实测 Lmin 推导标定偏置（几何铰点距 = 缸长 + 偏置）。
+
+        length_offset = L_geo(H0) − mean(Lmin)。几何、初始高度或未通电铰点长度
+        改变后，旧档案的偏置即失效，须按新填入的数据重算，避免残留值把中位
+        高度与限位整体抬偏。
+        """
+        if self.use_direct_points or self.unpowered_joint_lengths is None:
+            return 0.0
+        geo = self.geo_lengths_at(self.total_height_to_center_z(self.home_height))
+        val = float(np.mean(geo) - np.mean(self.unpowered_joint_lengths))
+        return 0.0 if abs(val) < 0.01 else val
+
+    def _leg_horizontal_sq(self) -> tuple[np.ndarray, np.ndarray]:
+        """返回六缸上下铰点水平投影平方与 Z 差 v_z = p_z − b_z。"""
+        b, p = self.anchors()
+        v = p - b
+        return v[:, 0] ** 2 + v[:, 1] ** 2, v[:, 2]
+
+    def mid_height_from_length(self, mid_length: float) -> float:
+        """由中点缸长闭式反推平台中位高度「底面→顶面」(mm)。
+
+        纯几何关系，不引用 Lmin / 初始高度：
+          H = mean(sqrt((Lmid + length_offset)² − r_i²)) − mean(v_iz) + 2·上平面偏移量
+        其中 r_i 为第 i 缸上下铰点水平投影，v_iz = 上铰点本地 Z − 下铰点 Z。
+        """
+        r2, vz = self._leg_horizontal_sq()
+        L = float(mid_length) + self.length_offset
+        rad = L * L - r2
+        if np.any(rad <= 0):
+            raise ValueError("中点缸长小于铰点水平投影，几何不可达")
+        vert = float(np.mean(np.sqrt(rad)))
+        return vert - float(np.mean(vz)) + 2.0 * self.upper_plane_offset
+
+    def mid_length_from_height(self, mid_height: float) -> float:
+        """由平台中位高度「底面→顶面」正推中点缸长 (6 缸均值, mm)。
+
+        与 mid_height_from_length 严格互逆；同样不引用 Lmin。
+        """
+        r2, vz = self._leg_horizontal_sq()
+        vert = float(mid_height) - 2.0 * self.upper_plane_offset + float(np.mean(vz))
+        if vert <= 0:
+            raise ValueError("平台中位高度过低，缸垂直分量为负，几何不可达")
+        return float(np.mean(np.sqrt(r2 + vert * vert))) - self.length_offset
+
+    def resolve_mid(self):
+        """按 mid_input_mode 的权威输入同步另一项中点参数。"""
+        low = self.unpowered_lengths()
+        low_mean = float(np.mean(low))
+        if self.unpowered_joint_lengths is None and self.mid_length <= 0 and self.mid_height <= 0:
+            # 无实测未通电铰点长度的档案：初始高度即中位高度，保持原口径不变
+            self.mid_height = (self.center_z_to_total_height(float(self.home_translation[2]))
+                               if self.use_direct_points else float(self.home_height))
+            self.mid_length = float(np.mean(self._geo_at(self.origin())))
+            return
+        if self.use_direct_points:
+            self.mid_height = self.center_z_to_total_height(float(self.home_translation[2]))
+            self.mid_length = float(np.mean(self._geo_at(self.home_translation)))
+            return
+        if self.mid_input_mode == "height" and self.mid_height > 0:
+            self.mid_length = self.mid_length_from_height(self.mid_height)
+        else:
+            if self.mid_length <= 0:
+                self.mid_length = low_mean + (self.stroke / 2.0 if self.stroke > 0 else 0.0)
+            self.mid_height = self.mid_height_from_length(self.mid_length)
+
+    def mid_consistency(self) -> tuple[float, float, float]:
+        """中点参数互验：返回 (缸长反推高度, 高度正推缸长, 偏差 mm)。"""
+        h_from_l = self.mid_height_from_length(self.mid_length)
+        l_from_h = self.mid_length_from_height(self.mid_height)
+        return h_from_l, l_from_h, abs(h_from_l - self.mid_height) + abs(l_from_h - self.mid_length)
+
     def origin(self) -> np.ndarray:
-        """零位时上平台中心世界坐标。"""
+        """零位(=行程中点)时上平台中心世界坐标。"""
         if self.use_direct_points:
             return self.home_translation.copy()
-        return np.array([0.0, 0.0, self.home_height])
+        return np.array([0.0, 0.0, self.total_height_to_center_z(self.mid_height)])
 
     def home_pose(self) -> np.ndarray:
-        """零位位姿 [x,y,z,roll,pitch,yaw]。"""
+        """零位位姿 [x,y,z,roll,pitch,yaw]（行程中点）。"""
         t = self.origin()
         return np.array([t[0], t[1], t[2], 0.0, 0.0, 0.0])
 
     def reference_lengths(self) -> np.ndarray:
-        """零位基准缸长：优先使用实测标定值。"""
-        if self.zero_lengths is not None:
-            return self.zero_lengths.copy()
-        b, p = self.anchors()
-        lens = np.linalg.norm(self.origin() + p - b, axis=1)
+        """零位(行程中点)基准几何铰点距离 (6,)。"""
+        lens = self._geo_at(self.origin())
         if np.any(lens <= 1e-9):
-            raise ValueError("零位缸长计算异常，请检查铰点配置（存在重合点）")
+            raise ValueError("零位铰点距离计算异常，请检查铰点配置（存在重合点）")
         return lens
+
+    def _limit_mode(self) -> str:
+        """行程口径：margin=两端余量（新口径），window=ΔL 窗口（旧口径）。"""
+        if self.limit_mode in ("margin", "window"):
+            return self.limit_mode
+        # auto：两端余量相等且配置了电缸物理总行程 → 余量模式
+        if self.min_length > 0 and self.min_length == self.max_length and self.stroke > 0:
+            return "margin"
+        return "window"
+
+    def usable_stroke(self) -> float:
+        """可用行程 (mm)：余量模式 = 物理行程−两端余量；窗口模式 = 上限−下限。"""
+        if self._limit_mode() == "margin":
+            return self.stroke - self.min_length - self.max_length
+        return self.max_length - self.min_length
+
+    def has_actuator_limits(self) -> bool:
+        """是否配置了有效缸长限位（正解/逆解/拖拽/工作空间统一判定）。"""
+        return self.usable_stroke() > 1e-9
 
     def actuator_limits(self) -> np.ndarray:
         """各缸绝对工作极限 (6,2)：[Lmin_abs, Lmax_abs]。
 
-        行程窗口由 [min_length, max_length] 定义，行程长度 S = max − min。
-        零位定义决定零位缸长 L0 在窗口中的位置：
-          - lowest：零位在行程起点 → [L0, L0 + S]
-          - middle：零位在行程中点 → [L0 − S/2, L0 + S/2]
-        即窗口绝对位置 = L0 − 零位在窗口内的偏移，再把 [min,max] 平移过去。
-        若上下限都为 0，则退回到电缸管理里配置的 stroke / leg_strokes。
+        零位固定为行程中点，故两种口径统一为以中点缸长为中心的对称区间：
+          [L_mid − S/2, L_mid + S/2]
+        其中 S = 可用行程：余量模式 = stroke − 最低位余量 − 最高位余量；
+        窗口模式 = max_length − min_length。S<=0 时视为未配置，回退宽松范围。
         """
         ref = self.reference_lengths()
         out = np.zeros((6, 2))
-        # 行程 S 恒等于 上限−下限；电缸管理的 stroke 只是物理上限校验，不参与计算
-        S = self.max_length - self.min_length
-        for i in range(6):
-            if S > 0:
-                # 零位在窗口内的偏移：lowest=起点(min)，middle=中点
-                zero_offset = (self.min_length + self.max_length) / 2.0 \
-                    if self.zero_reference == "middle" else self.min_length
-                lo = ref[i] - zero_offset + self.min_length
-                hi = ref[i] - zero_offset + self.max_length
-            else:
-                # 未配置行程：宽松默认，不误判超限（UI 会提示必填）
-                lo, hi = ref[i] * 0.5, ref[i] * 1.5
-            out[i] = (lo, hi)
+        S = self.usable_stroke()
+        if S > 0:
+            out[:, 0] = ref - S / 2.0
+            out[:, 1] = ref + S / 2.0
+        else:
+            out[:, 0] = ref * 0.5
+            out[:, 1] = ref * 1.5
         return out
 
     def to_dict(self) -> dict:
         d = {k: getattr(self, k) for k in (
             "base_radius", "platform_radius", "base_pair_angle", "platform_pair_angle",
-            "base_phase", "platform_phase", "home_height", "base_joint_z",
-            "platform_joint_z", "min_length", "max_length", "name",
+            "base_phase", "platform_phase", "home_height", "lower_plane_offset",
+            "upper_plane_offset", "length_offset", "mid_length", "mid_height", "mid_input_mode",
+            "min_length", "max_length", "limit_mode", "name",
             "structure", "base_joint_limit", "platform_joint_limit",
-            "stroke", "max_speed", "max_force", "actuator_bore",
+            "stroke", "max_force", "actuator_bore",
             "payload_mass", "platform_mass", "gravity",
-            "max_translation", "max_tilt", "zero_reference",
+            "max_translation", "max_tilt",
             "actuator_names", "actuator_codes", "actuator_brands",
             "leg_strokes", "leg_forces", "leg_speeds",
             "rated_force", "peak_force", "rated_speed", "peak_speed", "max_accel",
@@ -295,19 +437,32 @@ class PlatformConfig:
         d["base_points"] = None if self.base_points is None else self.base_points.tolist()
         d["platform_points"] = None if self.platform_points is None else self.platform_points.tolist()
         d["home_translation"] = None if self.home_translation is None else self.home_translation.tolist()
-        d["zero_lengths"] = None if self.zero_lengths is None else self.zero_lengths.tolist()
+        d["unpowered_joint_lengths"] = (None if self.unpowered_joint_lengths is None
+                                        else self.unpowered_joint_lengths.tolist())
         return d
+
+    # 旧档案键 → 新字段名的迁移表
+    _LEGACY_KEYS = {
+        "zero_lengths": "unpowered_joint_lengths",
+        "base_joint_z": "lower_plane_offset",
+        "platform_joint_z": "upper_plane_offset",
+    }
 
     @classmethod
     def from_dict(cls, d: dict) -> "PlatformConfig":
-        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+        migrated = {}
+        for k, v in d.items():
+            nk = cls._LEGACY_KEYS.get(k, k)
+            if nk in cls.__dataclass_fields__ and nk not in migrated:
+                migrated[nk] = v
+        return cls(**migrated)
 
 
 def effective_speed_cap(cfg) -> float:
     """超速校核的统一口径：优先电缸管理『最大线速度』peak_speed，
-    缺省回退额定线速度 rated_speed，再回退旧别名 max_speed。
-    返回 0 表示不校核。额定语义的派生字段（额定转速/功率等）不受本函数影响。"""
-    for attr in ("peak_speed", "rated_speed", "max_speed"):
+    缺省回退额定线速度 rated_speed。返回 0 表示不校核。
+    额定语义的派生字段（额定转速/功率等）不受本函数影响。"""
+    for attr in ("peak_speed", "rated_speed"):
         try:
             v = float(getattr(cfg, attr, 0) or 0)
         except (TypeError, ValueError):
@@ -371,7 +526,7 @@ class StewartKinematics:
         self.cfg = config
         self.base, self.platform = config.anchors()
         self.origin = config.origin()
-        self.ref_lengths = config.reference_lengths()
+        self.ref_lengths = config.reference_lengths()   # 零位(行程中点)几何铰点距离
         self._last_pose: Optional[np.ndarray] = None
 
     def safe_payloads(self, pose=None, accel: float = 1.0) -> np.ndarray:
@@ -405,23 +560,106 @@ class StewartKinematics:
             out[dof] = f_rated / denom if denom > 1e-12 else 0.0
         return out
 
+    def static_payload_details(self, f_rated=None, safety_factor=1.0) -> list[dict]:
+        """各动作在【极限位姿 + 竖直静重力】下的安全静载明细（6 项）。
+
+        力学模型（虚功原理，与并联机构静力学一致）：
+            J(q)ᵀ · f = −w_total(m)          w_total(m) = w_self + m · w_unit(q)
+        其中 f 为 6 根缸的轴向力 (N)，w_unit 为 1 kg 负载的重力旋量
+        [0, 0, −g, r×(−g·ẑ)]（N, N·mm）。由于 f 对 m 是仿射的，
+        逐缸解 |f_self,i + m·f_unit,i| ≤ F_allow 得到精确上限：
+            m_i = (F_allow − sign(f_unit,i)·f_self,i) / |f_unit,i|
+            m_max = min_i m_i
+        比「额定推力 / max|f_unit|」更严谨：平台自重力 f_self 按各自缸的
+        实际符号占用推力预算，而不是简单从额定值里减去一个标量。
+
+        最不利工况取法：
+        - 位姿：该轴 workspace_limits() 的正、负两个可达端点都算，取较小值；
+        - 负载位置：平移轴负载居中；转动轴负载置于上平台边缘半径 R 上，
+          遍历 24 个方位角取最不利（保守覆盖重心偏置的最坏方向）。
+
+        f_rated: 单缸额定推力 (N)，None 时取 cfg.rated_force（回退 max_force）。
+        safety_factor: 安全系数，默认 1.0（理论极限，未折减）。
+        """
+        rated = float(f_rated if f_rated is not None else
+                      (self.cfg.rated_force or self.cfg.max_force or 0.0))
+        try:
+            sf = float(safety_factor)
+        except (TypeError, ValueError):
+            sf = 1.0
+        if sf <= 0:
+            sf = 1.0
+        allow = rated / sf
+        g = float(self.cfg.gravity or 9.80665)
+        m_self = max(0.0, float(getattr(self.cfg, "platform_mass", 0.0) or 0.0))
+        r_mm = float(np.linalg.norm(self.platform[:, :2], axis=1).mean())
+        q_home = self.home_pose()
+        limits = self.workspace_limits() if allow > 0 else np.zeros((6, 2))
+        azimuths = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+        w_self = np.array([0.0, 0.0, -m_self * g, 0.0, 0.0, 0.0])
+
+        def empty(dof):
+            return {"dof": dof, "safe_kg": 0.0, "pose_ext": 0.0,
+                    "azimuth_deg": None, "limiting_leg": 0,
+                    "self_weight_kg": m_self, "rated_N": allow}
+
+        out = []
+        for dof in range(6):
+            best_kg, best = np.inf, empty(dof)
+            for ext in (float(limits[dof, 0]), float(limits[dof, 1])):
+                q = q_home.copy()
+                q[dof] += ext
+                jt_pinv = np.linalg.pinv(self.jacobian(q).T)
+                f_self = -(jt_pinv @ w_self)
+                rot = rot_matrix(q[3], q[4], q[5])
+                for th in ([None] if dof < 3 else azimuths):
+                    if th is None:
+                        w_unit = np.array([0.0, 0.0, -g, 0.0, 0.0, 0.0])
+                    else:
+                        r = rot @ np.array([r_mm * np.cos(th), r_mm * np.sin(th), 0.0])
+                        w_unit = np.array([0.0, 0.0, -g, *np.cross(r, (0.0, 0.0, -g))])
+                    f_unit = -(jt_pinv @ w_unit)        # N/kg
+                    active = np.abs(f_unit) > 1e-10
+                    if not np.any(active):
+                        continue
+                    idx = np.where(active)[0]
+                    m_i = (allow - np.sign(f_unit[idx]) * f_self[idx]) / np.abs(f_unit[idx])
+                    k = int(np.argmin(m_i))
+                    m_max = max(0.0, float(m_i[k]))
+                    if m_max < best_kg:
+                        best_kg = m_max
+                        best = {"dof": dof, "safe_kg": m_max, "pose_ext": ext,
+                                "azimuth_deg": None if th is None else float(np.degrees(th)),
+                                "limiting_leg": int(idx[k]) + 1,
+                                "self_weight_kg": m_self, "rated_N": allow}
+            out.append(best)
+        return out
+
+    def static_payloads(self, f_rated=None, safety_factor=1.0) -> np.ndarray:
+        """各动作在极限位姿下的安全静载质量 (6,)，单位 kg（static_payload_details 的数值简版）。"""
+        return np.array([d["safe_kg"] for d in
+                         self.static_payload_details(f_rated, safety_factor)], dtype=float)
+
     # ---- 正/逆运动学 ----
 
-    def leg_lengths(self, pose: np.ndarray) -> np.ndarray:
-        """逆解：位姿 -> 6 缸长度（闭式）。"""
+    def joint_distances(self, pose: np.ndarray) -> np.ndarray:
+        """逆解：位姿 -> 6 根绝对铰点距离 ||tips − base||（闭式，mm）。"""
         q = np.asarray(pose, dtype=float).reshape(-1)
         if q.size != 6 or not np.all(np.isfinite(q)):
             raise ValueError("位姿必须是 6 个有效数值 [x,y,z,roll,pitch,yaw]")
         r = rot_matrix(q[3], q[4], q[5])
         tips = self.platform @ r.T + q[:3]          # 上铰点世界坐标
-        vec = tips - self.base
-        lengths = np.linalg.norm(vec, axis=1)
+        lengths = np.linalg.norm(tips - self.base, axis=1)
         if np.any(lengths <= 1e-9):
-            raise ValueError("作动器长度为零，位姿无效")
+            raise ValueError("铰点距离为零，位姿无效")
         return lengths
 
+    def leg_lengths(self, pose: np.ndarray) -> np.ndarray:
+        """兼容别名：与 joint_distances 同口径（绝对铰点距离）。"""
+        return self.joint_distances(pose)
+
     def _residuals(self, q6: np.ndarray, target: np.ndarray) -> np.ndarray:
-        """FK 残差：对角度使用弧度（由求解变量进来）。"""
+        """FK 残差（绝对铰点距离口径）；对角度使用弧度（由求解变量进来）。"""
         r = rot_matrix(q6[3] * RAD2DEG, q6[4] * RAD2DEG, q6[5] * RAD2DEG)
         tips = self.platform @ r.T + q6[:3]
         return np.linalg.norm(tips - self.base, axis=1) - target
@@ -500,17 +738,17 @@ class StewartKinematics:
         """
         target = _as_six(lengths, "缸长输入")
         # 硬限位改为"记录警告"，不直接抛异常，方便用户看到越界状态
-        # 用相对零位行程推导的绝对上下限判断（min/max 是 ΔL，不是绝对缸长）
+        # 绝对上下限由 actuator_limits 统一推导（余量模式 / 窗口模式）
         limit_msgs = []
         abs_limits = self.cfg.actuator_limits()
         bad_lo = np.where(target < abs_limits[:, 0] - 1e-6)[0]
         bad_hi = np.where(target > abs_limits[:, 1] + 1e-6)[0]
         if bad_lo.size:
             limit_msgs.append(f"缸 {[int(i)+1 for i in bad_lo]} 低于行程下限 "
-                              f"(L0{self.cfg.min_length:+.1f}={abs_limits[bad_lo,0].min():.1f}mm)")
+                              f"{abs_limits[bad_lo,0].min():.1f}mm")
         if bad_hi.size:
             limit_msgs.append(f"缸 {[int(i)+1 for i in bad_hi]} 超过行程上限 "
-                              f"(L0{self.cfg.max_length:+.1f}={abs_limits[bad_hi,1].max():.1f}mm)")
+                              f"{abs_limits[bad_hi,1].max():.1f}mm")
 
         starts = []
         if strategy == "last" and self._last_pose is not None:
@@ -561,7 +799,12 @@ class StewartKinematics:
         dyn = self.kinematics_dynamics(pose, prev_pose, prev_velocity, dt)
         # env_warning 自带 "⚠ 限位：/✓ 限位：" 前缀，统一去掉后重新组装
         env_text = env_warning.split("：", 1)[-1] if "：" in env_warning else env_warning
-        all_limit = limit_msgs + ([env_text] if np.any(env_violations) else [])
+        # 输入缸长越界与包络检查会对同一批缸重复告警，按缸号+方向去重
+        all_limit = list(limit_msgs)
+        if np.any(env_violations):
+            for part in env_text.split("；"):
+                if part and not any(part == m or part in m or m in part for m in all_limit):
+                    all_limit.append(part)
         limit_text = ("⚠ 限位：" + "；".join(all_limit)) if all_limit else env_warning
         self._last_pose = pose.copy()
         return SolveResult(
@@ -637,9 +880,9 @@ class StewartKinematics:
     def workspace_limits(self) -> np.ndarray:
         """各动作在行程+摆角约束下的可达范围 (6,2) = [最小值, 最大值]（相对零位）。
 
-        关键：不假定零位一定可行（当行程下限 ΔL>0 时零位缸长 L0 会越下限）。
-        对每个自由度先粗扫描找到行程窗口内任一可行位姿，再向两侧二分扩展到
-        可行区间端点。这样修改行程上下限或摆角都能正确反映到结果。
+        关键：不假定零位一定可行。对每个自由度先粗扫描找到行程窗口内任一
+        可行位姿，再向两侧二分扩展到可行区间端点。这样修改余量/行程或摆角
+        都能正确反映到结果。
         """
         limits = self.cfg.actuator_limits()
         # 基准位姿取零位：各动作最大值 = 从零位出发在行程/摆角约束下能走多远。
@@ -771,8 +1014,8 @@ class StewartKinematics:
         q = np.asarray(pose, dtype=float).reshape(-1)
         if limits is None:
             limits = self.cfg.actuator_limits()
-        # 行程校验仅在配置了 S=上限−下限>0 时启用；stroke 不参与计算
-        has_limits = (self.cfg.max_length - self.cfg.min_length) > 0
+        # 行程校验：余量模式按 stroke−两端余量，窗口模式按上限−下限
+        has_limits = self.cfg.has_actuator_limits()
         if has_limits:
             lens = self.leg_lengths(q)
             if np.any(lens < limits[:, 0] - 1e-6) or np.any(lens > limits[:, 1] + 1e-6):
@@ -793,8 +1036,8 @@ class StewartKinematics:
         violations, msgs = [], []
         lens = self.leg_lengths(q)
 
-        # 缸长限位：仅当配置了 S=上限−下限>0 时校验；stroke 为物理上限校验不参与
-        has_limits = (self.cfg.max_length - self.cfg.min_length) > 0
+        # 缸长限位：余量模式按 stroke−两端余量，窗口模式按上限−下限
+        has_limits = self.cfg.has_actuator_limits()
         if has_limits:
             limits = self.cfg.actuator_limits()
             bad_lo = lens < limits[:, 0] - 1e-6
