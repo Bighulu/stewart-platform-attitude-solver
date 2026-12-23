@@ -124,23 +124,27 @@ HINTS: dict[str, HintDef] = {
         diagram="platform_phase", diagram_label="βp：上平台相对下平台的扭转",
         note="上平台相对下平台的安装扭转角。"),
     "home_height": HintDef(
-        "零位上平台中心高度 H0",
-        plain="平台在【零位】（缸不动、姿态归零的参考位置）时，上平台中心离底座平面的高度。"
-              "量底座平面到上平台中心的高度，单位毫米。这个数决定 6 根缸的基准长度。",
-        diagram="home_height", diagram_label="H0：底座平面 → 上平台中心",
-        note="零位时上平台中心距基座平面的高度。"),
-    "base_joint_z": HintDef(
-        "下铰点 Z 偏移",
-        plain="下铰点安装孔相对【底座平面】的高度差。如果铰点就贴在底座平面上，填 0；"
-              "如果有垫块把铰点抬高了 20mm，就填 20（往下凹则填负数）。",
-        diagram="base_joint_z", diagram_label="下铰点相对底座平面的高度",
-        note="下铰点相对基座平面的高度偏移。"),
-    "platform_joint_z": HintDef(
-        "上铰点 Z 偏移",
-        plain="上铰点相对【上平台中心平面】的高度差。铰点与平台中心同高填 0；"
-              "铰点装在平台上方 15mm 就填 15，装在下方填负数。",
-        diagram="platform_joint_z", diagram_label="上铰点相对平台中心的高度",
-        note="上铰点相对上平台中心的高度偏移。"),
+        "初始高度 H0（未启动，底面→顶面）",
+        plain="平台【未启动】（电缸未通电）时，整个平台从底面到顶面的总高度，单位毫米。"
+              "它不是上平台中心高度：核心几何的上平台中心 Z 由 H0 减去上下平面偏移量反算得到。"
+              "『电缸未通电铰点长度 Lmin』仅用于给出理论中点缸长 Lmin+行程/2；"
+              "行程中点时的总高由『平台中位高度 Hmid』给出（或由中点缸长纯几何反推）。",
+        diagram="home_height", diagram_label="H0：底面 → 顶面（未启动总高）",
+        note="平台未启动时底面到顶面的总高度。"),
+    "lower_plane_offset": HintDef(
+        "下平面偏移量（含板厚与向中间偏移）",
+        plain="从平台底面到下铰点中心的距离，已包含下板厚与铰点向中间的偏移，单位毫米。"
+              "它参与平台总高计算：总高 = 缸垂直分量 + 下平面偏移量 + 上平面偏移量。",
+        diagram="lower_plane_offset", diagram_label="下平面偏移量：底面 → 下铰点",
+        formula='<div class="eq">H<sub>总</sub> = L<sub>geo</sub>·cosθ + 下平面偏移量 + 上平面偏移量</div>',
+        note="下平面偏移量，含下板厚与向中间偏移。"),
+    "upper_plane_offset": HintDef(
+        "上平面偏移量（含板厚与向中间偏移）",
+        plain="从上铰点中心到平台顶面的距离，已包含上板厚与铰点向中间的偏移，单位毫米。"
+              "它参与平台总高计算：总高 = 缸垂直分量 + 下平面偏移量 + 上平面偏移量。",
+        diagram="upper_plane_offset", diagram_label="上平面偏移量：上铰点 → 顶面",
+        formula='<div class="eq">H<sub>总</sub> = L<sub>geo</sub>·cosθ + 下平面偏移量 + 上平面偏移量</div>',
+        note="上平面偏移量，含上板厚与向中间偏移。"),
     "pair_centers": HintDef(
         "三组铰点中心方位角",
         plain="三组成对铰点，各自的中线在底座平面上的方向角。"
@@ -162,20 +166,18 @@ HINTS: dict[str, HintDef] = {
         diagram="platform_joint_limit", diagram_label="上节点：缸轴与铰中轴夹角",
         note="上节点最大允许摆角，0 = 不校验。"),
     "stroke": HintDef(
-        "行程下限 / 上限（决定电缸行程）",
-        plain="这两项定义电缸的整个行程窗口：下限=行程起点，上限=行程终点，"
-              "行程长度 S = 上限 − 下限。例：下限0、上限50 → 行程50mm；"
-              "下限5、上限45 → 行程40mm。"
-              "零位定义只决定零位在窗口中的位置（最低位=零位在起点，中间位=零位在中点 S/2），"
-              "不改变行程长度。各项最大值只由 S 与摆角决定。"
-              "电缸管理里的『有效行程』是电缸的物理上限，S 不能超过它；"
-              "若上下限和电缸行程都为 0，视为未配置（必填）。",
-        diagram="stroke", diagram_label="行程窗口：下限 ~ 上限",
-        formula='<div class="eq">S = ΔL<sub>max</sub> − ΔL<sub>min</sub></div>'
-                '<p>零位=最低位：绝对范围 [L<sub>0</sub>, L<sub>0</sub>+S]；'
-                '零位=中间位：[L<sub>0</sub>−S/2, L<sub>0</sub>+S/2]。</p>'
-                '<p>约束：S ≤ 电缸有效行程(stroke)。</p>',
-        note="行程 S = 上限−下限；受电缸有效行程上限约束。"),
+        "最低位 / 最高位余量（决定可用行程）",
+        plain="这两项是电缸两端的调整余量，不是缸长窗口。电缸的『有效行程』是物理总行程，"
+              "可用行程 S = 有效行程 − 最低位余量 − 最高位余量。例：有效行程 50、两端各留 2 → S=46mm。"
+              "零位固定为行程中点：以中点缸长 Lmid 为中心对称，"
+              "可用范围 [Lmid−S/2, Lmid+S/2]。中点缸长与平台中位高度 Hmid 由几何关系互推互验，"
+              "输入其中一种另一种自动同步。各动作最大值随 S 与摆角实时联动。"
+              "若有效行程为 0 或两端余量之和 ≥ 有效行程，视为未配置。",
+        diagram="stroke", diagram_label="余量：两端各留一段",
+        formula='<div class="eq">S = 有效行程 − 最低位余量 − 最高位余量</div>'
+                '<p>零位=行程中点：[L<sub>mid</sub>−S/2, L<sub>mid</sub>+S/2]，'
+                'L<sub>mid</sub> = L<sub>0</sub> + 有效行程/2。</p>',
+        note="余量模式：可用行程 = 有效行程−两端余量。"),
     # ---- 电缸规格专用（此前误用 stroke，已修正）----
     "act_name": HintDef("电缸名称",
         plain="给每根缸起个便于识别的名字（如『左前缸』），纯记录用，不参与计算。",
@@ -187,13 +189,12 @@ HINTS: dict[str, HintDef] = {
         plain="填这根缸的品牌/厂家名称，纯记录用，不参与计算。",
         diagram="legs", diagram_label="L1~L6 缸编号", note="电缸品牌，仅记录。"),
     "act_stroke": HintDef("有效行程",
-        plain="每根电缸能伸缩的总行程（毫米），即最长长度减最短长度。"
-              "这是最关键的计算参数：应用参数后软件会据此自动算出每根缸的最大/最小长度。"
-              "例：行程 200、零位在最低位，则范围是 L0 ~ L0+200。",
+        plain="每根电缸能伸缩的物理总行程（毫米），即最长长度减最短长度。"
+              "它与『平台参数』页的最低/最高位余量共同决定可用行程："
+              "可用行程 S = 有效行程 − 两端余量。例：有效行程 50、两端各留 2 → 可用 46mm。",
         diagram="legs", diagram_label="缸的伸缩行程 S",
-        formula='<div class="eq">最低位基准：L<sub>min</sub>=L<sub>0</sub>, L<sub>max</sub>=L<sub>0</sub>+S</div>'
-                '<div class="eq">中间位基准：L<sub>min</sub>=L<sub>0</sub>−S/2, L<sub>max</sub>=L<sub>0</sub>+S/2</div>',
-        note="电缸有效行程，用于推导长度上下限。"),
+        formula='<div class="eq">S<sub>可用</sub> = 有效行程 − 最低位余量 − 最高位余量</div>',
+        note="电缸物理总行程，配合两端余量推导可用行程。"),
     "act_speed": HintDef("最大线速度",
         plain="电缸短时能跑的最快伸缩速度（毫米/秒），即规格书里的峰值/最大线速度。"
               "解算后若某缸所需速度超过此值会告警。填 0 = 不校验；若没填最大值，"
@@ -202,11 +203,14 @@ HINTS: dict[str, HintDef] = {
         formula='<div class="eq">L̇<sub>i</sub> = J<sub>i</sub>·q̇,&nbsp; |L̇<sub>i</sub>| ≤ v<sub>peak</sub></div>',
         note="电缸最大线速度(peak_speed)，0 时回退额定线速度；0 = 不校验。"),
     "act_force": HintDef("额定推力",
-        plain="单根电缸额定能输出的最大推力（牛顿 N）。软件根据负载质量和加速度估算所需推力，"
-              "超过此值会告警。填 0 = 不校验。",
+        plain="单根电缸持续输出的最大推力（牛顿 N）。一方面用于负载推力估算与超限告警，"
+              "另一方面是右侧「计算各动作最大静载」的唯一力约束：在六个动作各自的正/负极限位姿上，"
+              "计入平台自重与负载最不利偏心，逐缸解 |f| ≤ 额定推力，取最先达到额定的缸决定安全静载。"
+              "填 0 = 不做推力校核，也无法计算静载。",
         diagram="legs", diagram_label="推力上限",
-        formula='<div class="eq">F = pinv(J<sup>T</sup>)·w,&nbsp; |F<sub>i</sub>| ≤ F<sub>max</sub></div>',
-        note="电缸额定推力，0 = 不校验。"),
+        formula='<div class="eq">J<sup>T</sup>f = −(w<sub>自重</sub> + m·w<sub>单位负载</sub>),&nbsp;'
+                '|f<sub>i</sub>| ≤ F<sub>额定</sub></div>',
+        note="电缸额定推力，0 = 不校验；同时作为静载上限。"),
     "act_bore": HintDef("缸径",
         plain="电缸缸筒内径（毫米），作为规格记录。若日后要做液压/气压推力换算会用到，当前不直接参与计算。",
         diagram="legs", diagram_label="缸筒直径", note="电缸缸径，仅记录。"),
@@ -220,13 +224,19 @@ HINTS: dict[str, HintDef] = {
         plain="上平台自身的结构重量（千克 kg）。与负载质量相加后一起参与推力估算。填 0 表示忽略自重。",
         diagram="platform_radius", diagram_label="上平台自重",
         note="上平台自重，用于推力估算。"),
-    "act_zero_ref": HintDef("零位定义",
-        plain="决定行程如何在零位两侧分配：\n"
-              "『零位=最低位』：零位是缸完全收缩的位置，往上只能伸长一个行程；\n"
-              "『零位=中间位』：零位在行程中点，可上可下各半个行程。"
-              "选好后点『应用参数』，软件会自动算出每根缸的最大/最小长度。",
-        diagram="legs", diagram_label="零位在行程中的位置",
-        note="零位是行程最低位还是中间位。"),
+    "act_zero_ref": HintDef("中点参数（中点缸长 / 平台中位高度）",
+        plain="零位固定为电缸行程中点。中点缸长与平台中位高度两个输入框均可直接编辑，\n"
+              "输入任一项，另一项即按铰点几何自动同步出计算结果：\n"
+              "① 中点缸长 Lmid：电缸行至行程中点时的缸长（理论值 = Lmin + 有效行程/2，也可手动自定义）；\n"
+              "② 平台中位高度 Hmid：整个平台底面到顶面的高度，也可手动自定义输入。\n"
+              "两项按纯几何闭式互推，不引用 Lmin：Hmid = √(Lmid² − r²) + 下平面偏移量 + 上平面偏移量，"
+              "其中 r 为上下铰点水平投影；Lmin 仅用于给出理论中点缸长 Lmin+行程/2 供对照。\n"
+              "改动余量、有效行程、未通电铰点长度或中点参数后，『各动作最大值』实时刷新。",
+        diagram="legs", diagram_label="中点缸长 ↔ 平台中位高度（底面→顶面）",
+        formula='<div class="eq">H<sub>mid</sub> = √(L<sub>mid</sub>² − r²) '
+                '+ 下平面偏移量 + 上平面偏移量</div>'
+                '<div class="eq">L<sub>mid</sub> = √(r² + (H<sub>mid</sub> − 下偏移 − 上偏移)²)</div>',
+        note="中点缸长与平台中位高度（底面到顶面）纯几何互推，不依赖 Lmin。"),
     "max_translation": HintDef("最大平移包络",
         plain="允许平台中心相对零位平移的最大距离（毫米）。解算后若平移量超过此值会告警。填 0 = 不校验。",
         diagram="home_height", diagram_label="平移包络半径",
@@ -235,14 +245,16 @@ HINTS: dict[str, HintDef] = {
         plain="允许平台倾斜的最大角度（度，roll 与 pitch 合成）。解算后若倾角超过此值会告警。填 0 = 不校验。",
         diagram="platform_pair_angle", diagram_label="倾角包络",
         note="最大倾角，0 = 不校验。"),
-    "zero_lengths": HintDef(
-        "零位实测缸长 L0",
-        plain="平台在零位时，用尺子或编码器实测的 6 根缸孔中心距，按顺序填 6 个数。"
-              "这组数比几何计算值更准，能补偿装配误差。没有实测数据就 6 个都填 0，"
-              "软件会按几何自动算。",
-        diagram="zero_lengths", diagram_label="L1~L6 的零位实测值",
+    "unpowered_joint_lengths": HintDef(
+        "电缸未通电铰点长度 Lmin_1~Lmin_6",
+        plain="电缸未通电时实测的 6 根缸上下铰点中心距，按顺序填 6 个数。"
+              "这是电缸自身的铰点长度，不是按平台铰点几何推算的绝对铰点距离；"
+              "仅用于给出理论中点缸长 Lmin+行程/2 供对照，不参与中点缸长与平台中位高度的几何互推。"
+              "绝对铰点距离与相对零位偏移、电机圈数均按几何铰点距离口径计算。"
+              "没有实测数据就 6 个都填 0，软件按几何自动算。",
+        diagram="unpowered_joint_lengths", diagram_label="L1~L6 的电缸未通电铰点长度",
         formula=_EQ_LEN,
-        note="实测零位缸长，优先于几何计算值。"),
+        note="电缸未通电铰点长度，用于标定偏置与中点互推。"),
     "base_points": HintDef(
         "下平台铰点坐标 B1~B6",
         plain="直接坐标模式下用：逐个填 6 个下铰点的 X、Y、Z（世界坐标，毫米）。"
@@ -261,12 +273,13 @@ HINTS: dict[str, HintDef] = {
     "fk_leg_i": HintDef(
         "6 路作动器端部数据",
         plain="这里填你从设备上读回来的 6 个缸的数据，一根缸一行，共 6 行。"
-              "选『绝对缸长』就填每根缸的实际孔中心距（比如 620.5mm）；"
-              "选『相对零位位移』就填每根缸比零位伸出了多少（比如 +12.3，缩回填 -5.0）。"
+              "选『绝对铰点距离』就填每根缸上下铰点的几何距离 ||上铰点 − 下铰点||（比如 253.0mm）；"
+              "选『相对零位偏移』就填每根缸相对行程中点铰点距离变化了多少（比如 +12.3，缩回填 -5.0）；"
+              "调试模式的『电机圈数』由该偏移除以丝杆导程换算，缩短与伸长均可。"
               "顺序必须和 B1/P1、B2/P2……对应。",
-        diagram="legs", diagram_label="L1~L6：6 根缸的实测长度",
+        diagram="legs", diagram_label="L1~L6：6 根缸的绝对铰点距离或相对零位偏移",
         formula=_EQ_LEN,
-        note="每根缸的实测长度或相对零位位移。"),
+        note="每根缸的绝对铰点距离或相对零位偏移。"),
     "fk_dt": HintDef(
         "采样间隔 dt",
         plain="这一项没有机构图纸部位。它是两帧数据之间的时间间隔（秒）。"
@@ -390,12 +403,12 @@ HINTS: dict[str, HintDef] = {
         diagram="legs", diagram_label="L1~L6：各缸长度",
         formula="<p>由当前位姿闭式反算每根缸长度：</p>" + _EQ_LEN,
         note="上铰点与下铰点的欧氏距离。"),
-    "out_delta": HintDef("相对零位 ΔL", is_output=True,
-        plain="当前缸长比零位长了多少（正数=伸出，负数=缩回）。"
-               "这个值直接对应作动器要走的距离，是控制上最常用的量。",
-        diagram="legs", diagram_label="ΔL1~ΔL6：伸出量",
-        formula='<div class="eq">ΔL<sub>i</sub> = L<sub>i</sub> − L<sub>0,i</sub></div>' + _EQ_LEN,
-        note="当前缸长与零位缸长之差。"),
+    "out_delta": HintDef("相对零位偏移 ΔL", is_output=True,
+        plain="当前绝对铰点距离比行程中点（零位）铰点距离多出多少（正数=伸出，负数=缩回）。"
+               "这个值直接对应作动器从零位要走的距离，也是调试电机圈数的计算基准。",
+        diagram="legs", diagram_label="ΔL1~ΔL6：相对零位铰点距离偏移",
+        formula='<div class="eq">ΔL<sub>i</sub> = L<sub>i</sub> − L<sub>mid,i</sub></div>' + _EQ_LEN,
+        note="当前绝对铰点距离与零位几何铰点距离之差。"),
     "out_residual": HintDef("长度残差", is_output=True,
         plain="正解算完后，用求出的姿态反算回缸长，和你输入的缸长相差多少。"
                "这个数越接近 0 越好；如果很大（比如超过 0.01mm），"
@@ -453,9 +466,11 @@ HINTS: dict[str, HintDef] = {
               "CSV 仍导出完整 XYZ+Roll/Pitch/Yaw 六列。仅作可视化预览，不改变配置。",
         note="点云叠加在三维姿态主视口，颜色=可操作性（高对比三段色带）。"),
     "ws_action_max": HintDef("各动作最大值", is_output=True,
-        plain="应用参数后自动列出 X/Y/Z/Roll/Pitch/Yaw 在行程与摆角约束下的可达范围，"
-              "由工作空间限位规则实时计算。改动行程数值即可实时预览，无需点应用。",
-        note="位姿各轴可达范围（按行程/摆角约束）。"),
+        plain="列出 X/Y/Z/Roll/Pitch/Yaw 在可用行程与摆角约束下的实际可达区间（单向受限时显示 0~+值，"
+              "不写 ±）。由工作空间限位规则实时计算：改动余量、电缸有效行程、未通电铰点长度或摆角，"
+              "都会立即刷新，无需点应用。零位固定在行程中点，各方向均可双向运动，"
+              "具体幅度由可用行程与虎克铰摆角共同决定。",
+        note="位姿各轴可达区间（按可用行程/摆角约束，实时刷新）。"),
     "perf_ellipsoid": HintDef("力椭球",
         plain="开关在『三维姿态』页工具栏。打开后在视口画出等缸力下平台各方向的响应椭球："
               "半轴越长表示该方向越容易被驱动。数值面板（σ/条件数）仍在平台参数页。",
@@ -498,11 +513,10 @@ def _build_motor_hints():
     for f in _FIELDS:
         body = f.formula_text
         if f.derived:
-            plain = (f"这是自动计算项：{body}。"
-                     "修改源数据后本框会自动填入；若手动改动会被锁定，"
-                     "点旁边的『↺』可恢复自动计算。")
+            plain = (f"该项为手动输入，参考公式：{body}。"
+                     "电缸规格栏不再自动回填；该字段仍与其他功能（导出、调试前置校验等）保持关联。")
             formula = f'<div class="eq">{body}</div>'
-            note = f"{f.label}（派生）：{body}"
+            note = f"{f.label}（手动输入，参考公式）：{body}"
         else:
             plain = body
             formula = ""
@@ -521,7 +535,8 @@ _build_motor_hints()
 
 HINTS["dbg_revolutions"] = HintDef(
     "电机圈数与转速",
-    plain="调试模式下显示：每根缸相对零位的位移换算成电机圈数，以及当前缸速换算成电机转速。"
+    plain="调试模式下显示：每根缸相对零位的绝对铰点距离偏移 ΔL（缩短为负、伸长为正）"
+          "除以丝杆导程得到电机圈数，以及当前缸速换算成电机转速。"
           "需要丝杆导程(screw_lead)才能计算。",
     diagram="legs", diagram_label="各缸位移 → 电机圈数",
     formula='<div class="eq">圈数 rev = ΔL / 导程L</div>'
@@ -586,17 +601,17 @@ class PlatformDiagram(QWidget):
         elif h in ("base_pair_angle", "platform_pair_angle"):
             res["angle"] = h
             res["ring_b" if "base" in h else "ring_p"] = True
-        elif h in ("base_phase", "pair_centers", "base_joint_z", "base_points",
+        elif h in ("base_phase", "pair_centers", "lower_plane_offset", "base_points",
                    "base_joint_limit"):
             res["ring_b"] = True
-        elif h in ("platform_phase", "platform_joint_z", "platform_points",
+        elif h in ("platform_phase", "upper_plane_offset", "platform_points",
                    "platform_joint_limit"):
             res["ring_p"] = True
         elif h in ("home_height",):
             res["height"] = True
         elif h in ("axis_x", "axis_y", "axis_z"):
             res["axis"] = h[-1].upper()
-        elif h in ("legs", "stroke", "zero_lengths"):
+        elif h in ("legs", "stroke", "unpowered_joint_lengths"):
             res["legs"] = set(range(6))
         elif h in ("platform_joint_limit",):
             res["legs"] = set(range(6))
@@ -714,7 +729,7 @@ class PlatformDiagram(QWidget):
         self._line(p, cb, ct, c_dim, 1.2, glow=self._hl["height"], dash=Qt.DashLine)
         if self._hl["height"]:
             self._callout(p, QPointF((cb.x() + ct.x()) / 2, (cb.y() + ct.y()) / 2),
-                          self.label_text or "H0", c_hot, w, h)
+                          self.label_text or "中位上平台中心 Z", c_hot, w, h)
 
         # 6 根缸
         f = QFont(); f.setPointSize(8); p.setFont(f)
