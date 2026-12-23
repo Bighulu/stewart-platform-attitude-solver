@@ -1,47 +1,65 @@
 {
   "name": "6-UPS-E-P0050-12-50-DN",
-  "structure": "SPU",
   "created": "2026-11-23 11:18:26",
-  "modified": "2026-11-24 09:27:29",
+  "modified": "2026-12-23 16:02:54",
   "note": "上虎克铰+下立式虎克铰",
   "config": {
-    "base_radius": 240.0,
-    "platform_radius": 240.0,
-    "base_pair_angle": 81.06,
-    "platform_pair_angle": 38.94,
+    "base_radius": 120.909,
+    "platform_radius": 121.073,
+    "base_pair_angle": 40.222,
+    "platform_pair_angle": 81.966,
     "base_phase": 30.0,
     "platform_phase": 30.0,
     "home_height": 337.75,
-    "base_joint_z": 65.15,
-    "platform_joint_z": 43.0,
+    "lower_plane_offset": 65.15,
+    "upper_plane_offset": 43.0,
+    "length_offset": 0.0,
+    "mid_length": 258.49997938616383,
+    "mid_height": 362.9067,
+    "mid_input_mode": "height",
     "min_length": 2.0,
-    "max_length": 48.0,
+    "max_length": 2.0,
+    "limit_mode": "auto",
     "name": "6-UPS-E-P0050-12-50-DN",
     "structure": "SPU",
     "base_joint_limit": 35.0,
     "platform_joint_limit": 35.0,
     "stroke": 50.0,
-    "max_speed": 0.0,
-    "max_force": 500.0,
+    "max_force": 1100.0,
     "actuator_bore": 12.0,
     "payload_mass": 50.0,
     "platform_mass": 0.0,
     "gravity": 9.80665,
     "max_translation": 0.0,
     "max_tilt": 0.0,
-    "zero_reference": "middle",
     "actuator_names": [
-      "缸1"
+      ""
     ],
     "actuator_codes": [
       ""
     ],
     "actuator_brands": [
-      "爱氪锶"
+      ""
     ],
     "leg_strokes": null,
     "leg_forces": null,
     "leg_speeds": null,
+    "rated_force": 1100.0,
+    "peak_force": 3800.0,
+    "rated_speed": 150.0,
+    "peak_speed": 350.0,
+    "max_accel": 18.8,
+    "screw_lead": 3.0,
+    "rated_voltage": 220.0,
+    "rated_power": 400.0,
+    "rated_torque": 0.64,
+    "rated_current": 1.6,
+    "peak_current": 6.3,
+    "rated_rpm": 3000.0,
+    "max_rpm": 7000.0,
+    "torque_constant": 0.41,
+    "back_emf_constant": 28.4,
+    "debug_mode": false,
     "base_axis": null,
     "platform_axis": null,
     "pair_centers": [
@@ -53,7 +71,14 @@
     "base_points": null,
     "platform_points": null,
     "home_translation": null,
-    "zero_lengths": null
+    "unpowered_joint_lengths": [
+      233.5,
+      233.5,
+      233.5,
+      233.5,
+      233.5,
+      233.5
+    ]
   },
   "fk_inputs": {
     "mode": 1,
@@ -66,6 +91,14 @@
       0.0
     ],
     "relative": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "revolutions": [
       0.0,
       0.0,
       0.0,
